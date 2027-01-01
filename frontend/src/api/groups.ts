@@ -229,10 +229,13 @@ export async function updateReceiptItems(
 export async function patchReceipt(
   receiptId: string,
   payload: unknown,
-  confirmBalanceChange = false,
+  options?: { confirmBalanceChange?: boolean; confirmCurrencyConversion?: boolean },
 ) {
+  const params: Record<string, boolean> = {}
+  if (options?.confirmBalanceChange) params.confirm_balance_change = true
+  if (options?.confirmCurrencyConversion) params.confirm_currency_conversion = true
   const response = await api.patch<Receipt>(`/receipts/${receiptId}`, payload, {
-    params: confirmBalanceChange ? { confirm_balance_change: true } : undefined,
+    params: Object.keys(params).length > 0 ? params : undefined,
   })
   return response.data
 }

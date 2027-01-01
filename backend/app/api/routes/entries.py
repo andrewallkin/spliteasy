@@ -80,12 +80,22 @@ def _reject_fields_not_of_type(
 
 
 def _check_split_users(
-    splits: list[ManualSplit], member_ids: set[uuid.UUID]
+    splits: list[ManualSplit],
+    member_ids: set[uuid.UUID],
+    preserved_participants: set[uuid.UUID] | None = None,
 ) -> None:
     if not splits:
         raise HTTPException(status_code=400, detail="At least one user must be selected")
     user_ids = [split.user_id for split in splits]
-    if any(uid not in member_ids for uid in user_ids):
+    # When preserving stored participants, departed members are tolerated: the
+    # former-member balance guard decides whether the change is allowed.
+    unknown = [
+        uid
+        for uid in user_ids
+        if uid not in member_ids
+        and (preserved_participants is None or uid not in preserved_participants)
+    ]
+    if unknown:
         raise HTTPException(status_code=400, detail="Split users must be group members")
     if len(set(user_ids)) != len(user_ids):
         raise HTTPException(status_code=400, detail="Duplicate split users are not allowed")
@@ -112,6 +122,7 @@ def _build_split_rows(
     paid_by: uuid.UUID,
     splits: list[ManualSplit],
     member_ids: set[uuid.UUID],
+    preserved_participants: set[uuid.UUID] | None = None,
 ) -> list[dict[str, uuid.UUID | Decimal | None]]:
     if total_amount <= 0:
         raise HTTPException(status_code=400, detail="Amount must be positive")
@@ -123,7 +134,7 @@ def _build_split_rows(
         # A non-empty splits list is an "custom equal" among the listed users only;
         # an empty list (or omitted) means all current members.
         if splits:
-            _check_split_users(splits, member_ids)
+            _check_split_users(splits, member_ids, preserved_participants)
             target_ids = {split.user_id for split in splits}
         else:
             target_ids = member_ids
@@ -140,7 +151,7 @@ def _build_split_rows(
         _reject_fields_not_of_type(splits, set(), split_type)
         if len(splits) != 1:
             raise HTTPException(status_code=400, detail="Full split requires one split target")
-        _check_split_users(splits, member_ids)
+        _check_split_users(splits, member_ids, preserved_participants)
         owe_user = splits[0].user_id
         if owe_user == paid_by:
             raise HTTPException(status_code=400, detail="Payer cannot owe themselves")
@@ -150,7 +161,7 @@ def _build_split_rows(
 
     if split_type == "percentage":
         _reject_fields_not_of_type(splits, {"percentage"}, split_type)
-        _check_split_users(splits, member_ids)
+        _check_split_users(splits, member_ids, preserved_participants)
         if any(split.percentage is None for split in splits):
             raise HTTPException(status_code=400, detail="Percentage split requires a percentage per user")
         total_percentage = sum(split.percentage for split in splits)
@@ -181,7 +192,7 @@ def _build_split_rows(
 
     if split_type == "exact":
         _reject_fields_not_of_type(splits, {"amount"}, split_type)
-        _check_split_users(splits, member_ids)
+        _check_split_users(splits, member_ids, preserved_participants)
         if any(split.amount is None for split in splits):
             raise HTTPException(status_code=400, detail="Exact split requires an amount per user")
         if any(split.amount <= 0 for split in splits):
@@ -203,7 +214,7 @@ def _build_split_rows(
 
     if split_type == "shares":
         _reject_fields_not_of_type(splits, {"weight"}, split_type)
-        _check_split_users(splits, member_ids)
+        _check_split_users(splits, member_ids, preserved_participants)
         if any(split.weight is None for split in splits):
             raise HTTPException(status_code=400, detail="Shares split requires a weight per user")
         ordered = sorted(splits, key=lambda split: str(split.user_id))
@@ -474,6 +485,7 @@ async def update_entry(
         split_type=split_type,
         stored_type=stored_type,
         existing_splits=existing_splits,
+        total_amount=total_amount,
     )
 
     split_rows = _build_split_rows(
@@ -482,6 +494,13 @@ async def update_entry(
         paid_by=paid_by,
         splits=splits_payload,
         member_ids=member_ids,
+        # When the frontend omits splits it is preserving the original
+        # participants (which may include departed members).
+        preserved_participants=(
+            {split.user_id for split in existing_splits}
+            if payload.splits is None
+            else None
+        ),
     )
 
     entry.description = new_description
@@ -554,6 +573,7 @@ def _resolve_update_splits(
     split_type: str,
     stored_type: str,
     existing_splits: list[ManualEntrySplit],
+    total_amount: Decimal,
 ) -> list[ManualSplit]:
     """Work out the splits for a structural update.
 
@@ -590,10 +610,17 @@ def _resolve_update_splits(
                 for split in existing_splits
             ]
         if split_type == "exact":
-            # Stored amounts can only be reused while they still match the total.
+            # Reuse the stored amounts while they still add up to the (possibly
+            # unchanged) total; only require new splits when they don't match.
+            stored_total = sum(split.amount for split in existing_splits)
+            if stored_total == total_amount:
+                return [
+                    ManualSplit(user_id=split.user_id, amount=split.amount)
+                    for split in existing_splits
+                ]
             raise HTTPException(
                 status_code=400,
-                detail="Supply splits to change an exact-amount expense",
+                detail="Stored exact amounts no longer match the new total; supply splits to update this expense",
             )
         if split_type == "shares":
             if any(split.weight is None for split in existing_splits):

@@ -1,13 +1,51 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { assigneesFromSaved, buildAssignmentPayload } from './assignmentPayload.ts'
+import {
+  assigneesFromSaved,
+  buildAssignmentPayload,
+  sharesFromAssignees,
+} from './assignmentPayload.ts'
 
-describe('buildAssignmentPayload', () => {
-  it('maps a single assignee to a full share', () => {
-    const result = buildAssignmentPayload([
-      { key: '1', id: 'item-1', assignees: ['c'] },
+describe('sharesFromAssignees', () => {
+  it('maps a single assignee to a full share without needing item ids', () => {
+    assert.deepEqual(sharesFromAssignees(['c']), [
+      { user_id: 'c', share_type: 'full' },
     ])
+  })
+
+  it('maps two or more assignees to an equal split among exactly those people', () => {
+    assert.deepEqual(sharesFromAssignees(['b', 'c']), [
+      { user_id: 'b', share_type: 'equal' },
+      { user_id: 'c', share_type: 'equal' },
+    ])
+  })
+
+  it('keeps every assignee in a five-member subset', () => {
+    const shares = sharesFromAssignees(['a', 'b', 'c', 'd', 'e'])
+    assert.equal(shares.length, 5)
+    assert.equal(shares.some((share) => share.share_type !== 'equal'), false)
+  })
+
+  it('returns no shares when nobody is selected', () => {
+    assert.deepEqual(sharesFromAssignees([]), [])
+  })
+})
+
+describe('buildAssignmentPayload (assign endpoint)', () => {
+  it('requires a line item id or key mapping', () => {
+    const result = buildAssignmentPayload([{ key: '1', assignees: ['c'] }])
+    assert.equal(result.ok, false)
+    if (!result.ok) {
+      assert.equal(result.error, 'Save the items before assigning them')
+    }
+  })
+
+  it('builds one assignment per saved item', () => {
+    const result = buildAssignmentPayload(
+      [{ key: '1', assignees: ['c'] }],
+      { '1': 'item-1' },
+    )
     assert.deepEqual(result, {
       ok: true,
       assignments: [
@@ -16,56 +54,15 @@ describe('buildAssignmentPayload', () => {
     })
   })
 
-  it('maps two or more assignees to an equal split among exactly those people', () => {
-    const result = buildAssignmentPayload([
-      { key: '1', id: 'item-1', assignees: ['b', 'c'] },
-    ])
-    assert.deepEqual(result, {
-      ok: true,
-      assignments: [
-        {
-          line_item_id: 'item-1',
-          shares: [
-            { user_id: 'b', share_type: 'equal' },
-            { user_id: 'c', share_type: 'equal' },
-          ],
-        },
-      ],
-    })
-  })
-
-  it('keeps every assignee in a five-member subset', () => {
-    const result = buildAssignmentPayload([
-      { key: '1', id: 'item-1', assignees: ['a', 'b', 'c', 'd', 'e'] },
-    ])
-    assert.equal(result.ok, true)
-    if (result.ok) {
-      assert.equal(result.assignments[0].shares.length, 5)
-      assert.equal(
-        result.assignments[0].shares.some((share) => share.share_type !== 'equal'),
-        false,
-      )
-    }
-  })
-
   it('rejects an item with no assignees', () => {
-    const result = buildAssignmentPayload([
-      { key: '1', id: 'item-1', assignees: [] },
-    ])
+    const result = buildAssignmentPayload(
+      [{ key: '1', id: 'item-1', assignees: [] }],
+    )
     assert.equal(result.ok, false)
   })
 
   it('rejects an empty item list', () => {
     assert.equal(buildAssignmentPayload([]).ok, false)
-  })
-
-  it('falls back to the key-to-id mapping for unsaved items', () => {
-    const result = buildAssignmentPayload(
-      [{ key: 'new-1', assignees: ['a', 'b'] }],
-      { 'new-1': 'saved-id-1' },
-    )
-    assert.equal(result.ok, true)
-    if (result.ok) assert.equal(result.assignments[0].line_item_id, 'saved-id-1')
   })
 })
 

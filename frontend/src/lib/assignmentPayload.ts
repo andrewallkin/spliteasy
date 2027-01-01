@@ -13,6 +13,21 @@ export type AssignableItem = {
 }
 
 export type AssignmentShare = { user_id: string; share_type: 'full' | 'equal' }
+
+/**
+ * Convert an assignee list into the `shares` payload for the atomic save:
+ * one person → full, two or more → equal for exactly those people.
+ * The atomic PUT carries shares on each item, so no line-item ids are needed.
+ */
+export function sharesFromAssignees(assignees: string[]): AssignmentShare[] {
+  const unique = Array.from(new Set(assignees))
+  if (unique.length === 0) return []
+  if (unique.length === 1) {
+    return [{ user_id: unique[0], share_type: 'full' }]
+  }
+  return unique.map((user_id) => ({ user_id, share_type: 'equal' }))
+}
+
 export type AssignmentPayload = { line_item_id: string; shares: AssignmentShare[] }
 
 export type AssignmentBuildResult =

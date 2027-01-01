@@ -142,9 +142,12 @@ async def test_foreign_currency_receipts_excluded_from_balances(
     assert response.status_code == 400
     assert "balances use ZAR" in response.json()["detail"]
 
-    # Convert the receipt to rand; assigning then includes it.
+    # Convert the receipt to rand (confirmed); assigning then includes it.
     patched = await client.patch(
-        f"/receipts/{receipt.id}", json={"currency": "ZAR", "total_amount": "100.00"}, headers=a.headers
+        f"/receipts/{receipt.id}",
+        json={"currency": "ZAR", "total_amount": "100.00"},
+        params={"confirm_currency_conversion": True},
+        headers=a.headers,
     )
     assert patched.status_code == 200
     assigned = await client.post(
@@ -210,9 +213,12 @@ async def test_excluded_receipts_listed_in_balances(client, db_session, make_use
     ]
     assert all(item["net_amount"] == "0.00" for item in balances["balances"])
 
-    # Patching the currency to rand includes it again (after assignment below).
+    # Patching the currency to rand (confirmed) includes it again.
     patched = await client.patch(
-        f"/receipts/{receipt.id}", json={"currency": "ZAR"}, headers=a.headers
+        f"/receipts/{receipt.id}",
+        json={"currency": "ZAR"},
+        params={"confirm_currency_conversion": True},
+        headers=a.headers,
     )
     assert patched.status_code == 200
     balances = (await client.get(f"/groups/{group.id}/balances", headers=a.headers)).json()
@@ -228,6 +234,40 @@ async def test_unrecognised_patch_currency_rejected(client, db_session, make_use
     )
     assert response.status_code == 400
     assert "Unsupported currency" in response.json()["detail"]
+
+
+async def test_converting_foreign_receipt_to_zar_requires_confirmation(
+    client, db_session, make_user, make_group
+):
+    a = await make_user("A")
+    group = await make_group("g", [a.user])
+    receipt = await seed_receipt(
+        db_session, group, a.user, [("Item", "10.00")], currency="USD"
+    )
+
+    response = await client.patch(
+        f"/receipts/{receipt.id}", json={"currency": "ZAR"}, headers=a.headers
+    )
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "currency_conversion_required"
+    # Unchanged until confirmed.
+    assert (await client.get(f"/receipts/{receipt.id}", headers=a.headers)).json()["currency"] == "USD"
+
+    confirmed = await client.patch(
+        f"/receipts/{receipt.id}",
+        json={"currency": "ZAR"},
+        params={"confirm_currency_conversion": True},
+        headers=a.headers,
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["currency"] == "ZAR"
+
+    # ZAR → ZAR needs no confirmation; non-ZAR → non-ZAR doesn't either.
+    second = await client.patch(
+        f"/receipts/{receipt.id}", json={"currency": "USD"}, headers=a.headers
+    )
+    assert second.status_code == 200
 
 
 async def test_plain_item_replacement_resets_assigned_receipt(

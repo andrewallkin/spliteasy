@@ -207,6 +207,70 @@ async def test_exact_split(client, make_user, make_group):
     assert "differs from the expense total" in short.json()["detail"]
 
 
+async def test_exact_expense_patch_without_splits_reuses_stored_amounts(
+    client, make_user, make_group
+):
+    a, b, c = await make_user("A"), await make_user("B"), await make_user("C")
+    group = await make_group("g", [a.user, b.user, c.user])
+    created = await create_entry(
+        client, a, group, total="200.00", split_type="exact",
+        splits=[
+            {"user_id": a.id, "amount": "100.00"},
+            {"user_id": b.id, "amount": "60.00"},
+            {"user_id": c.id, "amount": "40.00"},
+        ],
+    )
+    entry_id = created.json()["id"]
+
+    # Payer change with the total unchanged: stored amounts are reused.
+    response = await patch_entry(client, a, group.id, entry_id, {"paid_by": b.id})
+    assert response.status_code == 200, response.text
+    amounts = {split["user_id"]: split["amount"] for split in response.json()["splits"]}
+    assert amounts == {a.id: "100.00", b.id: "60.00", c.id: "40.00"}
+
+    # Changing the total without new exact amounts still requires splits.
+    response = await patch_entry(client, a, group.id, entry_id, {"total_amount": "180.00"})
+    assert response.status_code == 400
+    assert "no longer match the new total" in response.json()["detail"]
+
+
+async def test_amount_patch_without_splits_preserving_former_member(
+    client, db_session, make_user, make_group
+):
+    a, b, c = await make_user("A"), await make_user("B"), await make_user("C")
+    group = await make_group("g", [a.user, b.user, c.user])
+    created = await create_entry(
+        client, a, group, total="90.00",
+        splits=[{"user_id": b.id}, {"user_id": c.id}],
+        paid_by=a.id,
+    )
+    entry_id = created.json()["id"]
+    from sqlalchemy import select
+
+    from app.models.group_member import GroupMember
+    from db_helpers import seed_unlinked_settlement
+
+    # C settles fully and leaves; their balance is zero.
+    await seed_unlinked_settlement(db_session, group, c.user, a.user, "45.00")
+    member = (
+        await db_session.scalars(
+            select(GroupMember).where(
+                GroupMember.group_id == group.id, GroupMember.user_id == c.id
+            )
+        )
+    ).one()
+    await db_session.delete(member)
+    await db_session.commit()
+
+    # Changing the amount without splits preserves the original participants
+    # (including the departed C), and the former-member guard rejects the
+    # change because it would give C a non-zero balance again. The former-member
+    # check takes priority over the settlement confirmation.
+    response = await patch_entry(client, a, group.id, entry_id, {"total_amount": "100.00"})
+    assert response.status_code == 409
+    assert "former member" in response.json()["detail"]
+
+
 async def test_shares_split(client, make_user, make_group):
     a, b, c = await make_user("A"), await make_user("B"), await make_user("C")
     group = await make_group("g", [a.user, b.user, c.user])

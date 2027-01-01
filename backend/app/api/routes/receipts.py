@@ -284,6 +284,7 @@ async def patch_receipt(
     receipt_id: uuid.UUID,
     payload: ReceiptPatchRequest,
     confirm_balance_change: bool = False,
+    confirm_currency_conversion: bool = False,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
     gcs: GCSService = Depends(get_gcs_service),
@@ -322,6 +323,21 @@ async def patch_receipt(
                     status_code=409,
                     detail="Cannot change the currency after someone marked this receipt as paid",
                 )
+            if not is_zar_code(old_currency) and is_zar_code(new_currency):
+                # Converting a foreign receipt to rand must be an explicit
+                # confirmation that the amounts were actually converted.
+                if not confirm_currency_conversion:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "currency_conversion_required",
+                            "message": (
+                                "Changing this receipt to ZAR counts its amounts as rand. "
+                                "Confirm that you have converted the total and line items "
+                                "to rand first."
+                            ),
+                        },
+                    )
             receipt.currency = new_currency
 
     await db.flush()

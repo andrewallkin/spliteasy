@@ -24,11 +24,12 @@ import {
 } from '@/components/receipt/ItemAssignControls'
 import { TotalGapBanner } from '@/components/receipt/TotalGapBanner'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
+import { sharesFromAssignees } from '@/lib/assignmentPayload'
 import { defaultPayerId, twoPersonPaidByOptions } from '@/lib/memberLabels'
 import { groupTheme } from '@/lib/theme'
 import type { GroupMember, OCRLineItem, Receipt } from '@/types/models'
-import { DEFAULT_CURRENCY, formatCurrency } from '@/utils/currency'
-import { getErrorMessage } from '@/utils/errors'
+import { DEFAULT_CURRENCY, formatCurrency, isZarCurrencyText } from '@/utils/currency'
+import { getBalanceChangeDetail, getErrorMessage, type BalanceChangeDetail } from '@/utils/errors'
 import { allocateEqual, toCents } from '@/utils/allocation'
 import { isMoneyTextValid, parseMoneyInput } from '@/utils/money'
 
@@ -324,10 +325,7 @@ export function ReceiptUploadPage() {
       const itemsPayload = items.map((item) => {
         const state = assignStateFor(item, members)
         const assignees = assigneesFromState(state, memberIds)
-        const shares = assignees.map((user_id) => ({
-          user_id,
-          share_type: assignees.length === 1 ? 'full' : 'equal',
-        }))
+        const shares = sharesFromAssignees(assignees)
         return {
           description: item.description || 'Item',
           amount: (parseFloat(item.final_line_total) || 0).toFixed(2),
@@ -339,15 +337,51 @@ export function ReceiptUploadPage() {
           shares,
         }
       })
-      await updateReceiptItems(receipt.id, { items: itemsPayload, paid_by: paidBy })
-
-      // 2. Receipt-level fields (nickname, merchant, total)
-      await api.patch(`/receipts/${receipt.id}`, {
+      const receiptPayload = {
         nickname: nickname || null,
         merchant_name: merchantName || null,
         total_amount: totalAmount.trim() === '' ? null : parsedTotal.ok ? parsedTotal.text : null,
-      })
+      }
+      try {
+        await updateReceiptItems(receipt.id, { items: itemsPayload, paid_by: paidBy })
+        // 2. Receipt-level fields (nickname, merchant, total)
+        await api.patch(`/receipts/${receipt.id}`, receiptPayload)
+      } catch (saveError) {
+        const detail = getBalanceChangeDetail(saveError)
+        if (!detail) throw saveError
+        setIsSaving(false)
+        await confirmAndSave(itemsPayload, receiptPayload, detail)
+        return
+      }
 
+      setStep('summary')
+    } catch (error) {
+      addToast('error', getErrorMessage(error, 'Unable to save receipt'))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  async function confirmAndSave(
+    itemsPayload: unknown,
+    receiptPayload: unknown,
+    detail: BalanceChangeDetail,
+  ) {
+    const lines = detail.changes
+      .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
+      .join('\n')
+    const confirmed = await discardConfirm.confirm({
+      title: 'This changes balances',
+      message: `${detail.message}\n\n${lines}`,
+      confirmLabel: 'Save anyway',
+    })
+    if (!confirmed) return
+    setIsSaving(true)
+    try {
+      await updateReceiptItems(receipt!.id, itemsPayload, true)
+      await api.patch(`/receipts/${receipt!.id}`, receiptPayload, {
+        params: { confirm_balance_change: true },
+      })
       setStep('summary')
     } catch (error) {
       addToast('error', getErrorMessage(error, 'Unable to save receipt'))
@@ -552,6 +586,12 @@ export function ReceiptUploadPage() {
               )}
             </Card>
 
+            {!isZarCurrencyText(currency) && (
+              <p className="rounded-[20px] border-[1.5px] border-orange-200 bg-orange-50/60 px-3 py-2 text-xs font-semibold leading-5 text-orange-700">
+                This receipt is in {currency}. SplitEasy balances use ZAR — convert the amounts to
+                rand and change the currency to ZAR before assigning.
+              </p>
+            )}
             <TotalGapBanner items={items} totalAmount={totalAmount} currency={currency} />
 
             <div className="flex items-center justify-between gap-2 px-0.5">

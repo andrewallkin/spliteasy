@@ -390,6 +390,11 @@ export function useExpenseEntryModal(
       }
     }
 
+    // When the participants are unchanged, omit `splits` so the backend
+    // preserves the stored participants (including any departed members)
+    // and recalculates the shares for the new total.
+    const participantsChanged =
+      JSON.stringify(splitStateDraft) !== JSON.stringify(initialSnapshot?.state)
     let payload: unknown
     if (entryHasPaidSplits(selectedEntry) || !structural) {
       payload = { description: descriptionDraft.trim() }
@@ -406,7 +411,7 @@ export function useExpenseEntryModal(
         total_amount: parsedAmount.ok ? parsedAmount.text : undefined,
         split_type: splitsResult.split_type,
         paid_by: paidByDraft,
-        splits: splitsResult.splits,
+        ...(participantsChanged ? { splits: splitsResult.splits } : {}),
       }
     }
 

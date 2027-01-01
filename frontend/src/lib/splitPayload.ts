@@ -157,7 +157,15 @@ export function draftStateFromEntry(
     weights: {},
   }
   if (splitType === 'equal') {
-    base.equalMembers = splits.length === memberIds.length ? 'all' : splits.map((s) => s.user_id)
+    // "All" only when every stored participant is a current member AND every
+    // current member is a stored participant. Counts can lie: a departed
+    // member replaced by a new one keeps the count equal but the sets differ.
+    const storedIds = splits.map((split) => split.user_id)
+    const isAll =
+      storedIds.length === memberIds.length &&
+      storedIds.every((id) => memberIds.includes(id)) &&
+      memberIds.every((id) => storedIds.includes(id))
+    base.equalMembers = isAll ? 'all' : storedIds
   } else if (splitType === 'full') {
     base.fullUserId = splits[0]?.user_id ?? ''
   } else if (splitType === 'percentage') {

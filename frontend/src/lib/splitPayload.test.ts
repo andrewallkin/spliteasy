@@ -126,6 +126,17 @@ describe('draftStateFromEntry', () => {
     assert.equal(state.equalMembers, 'all')
   })
 
+  it('keeps the stored subset when counts match but members differ (former member replaced)', () => {
+    // Group was A, B, C; C left and D joined. Stored participants: A, B, D —
+    // same count as the current members, but D is not in the stored list.
+    const state = draftStateFromEntry('equal', ['a', 'b', 'd'], [
+      { user_id: 'a', amount: '30.00' },
+      { user_id: 'b', amount: '30.00' },
+      { user_id: 'c', amount: '30.00' },
+    ])
+    assert.deepEqual(state.equalMembers, ['a', 'b', 'c'])
+  })
+
   it('restores percentages, exact amounts and weights', () => {
     const percentages = draftStateFromEntry('percentage', ['a', 'b', 'c'], [
       { user_id: 'a', percentage: '50.00' },

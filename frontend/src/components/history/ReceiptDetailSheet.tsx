@@ -26,7 +26,7 @@ import {
   type ItemAssignState,
 } from '@/components/receipt/ItemAssignControls'
 import { TotalGapBanner } from '@/components/receipt/TotalGapBanner'
-import { buildAssignmentPayload, assigneesFromSaved } from '@/lib/assignmentPayload'
+import { assigneesFromSaved, sharesFromAssignees } from '@/lib/assignmentPayload'
 import type {
   GroupHistoryEntrySplitLine,
   GroupHistoryItem,
@@ -34,7 +34,7 @@ import type {
   GroupMember,
   OCRLineItem,
 } from '@/types/models'
-import { DEFAULT_CURRENCY, formatCurrency } from '@/utils/currency'
+import { DEFAULT_CURRENCY, formatCurrency, isZarCurrencyText } from '@/utils/currency'
 import { getBalanceChangeDetail, getErrorMessage, type BalanceChangeDetail } from '@/utils/errors'
 import { allocateEqual, toCents } from '@/utils/allocation'
 import { isMoneyTextValid, parseMoneyInput } from '@/utils/money'
@@ -468,6 +468,7 @@ export function useReceiptDetailModal(
   const [initialItems, setInitialItems] = useState<ReceiptItemDraft[]>([])
   const [initialPaidBy, setInitialPaidBy] = useState('')
   const [initialCurrency, setInitialCurrency] = useState('')
+  const [initialStatus, setInitialStatus] = useState('')
 
   async function openReceiptModal(item: GroupHistoryItem) {
     if (item.type !== 'receipt') return
@@ -486,6 +487,7 @@ export function useReceiptDetailModal(
     setReceiptSplits(data.splits ?? [])
     setPayerDisplayName(data.paid_by ?? null)
     setInitialCurrency(data.currency ?? 'ZAR')
+    setInitialStatus((data.status as string) ?? '')
 
     try {
       const [ocrItems, groupMembers, receiptResponse] = await Promise.all([
@@ -633,7 +635,10 @@ export function useReceiptDetailModal(
       addToast('error', 'Select who paid')
       return
     }
-    const hasStructure = structuralChange(
+    const isAssignedAtLoad = initialStatus === 'assigned'
+    // A confirmed (not-yet-assigned) receipt must always be saved through the
+    // atomic assignment endpoint, even when nothing else changed.
+    const hasStructure = !isAssignedAtLoad || structuralChange(
       items,
       initialItems,
       paidBy,
@@ -641,41 +646,54 @@ export function useReceiptDetailModal(
       currency,
       initialCurrency,
     )
+    // Converting a foreign receipt to rand must be confirmed before it counts
+    // its amounts as rand.
+    const convertsToZar =
+      !isZarCurrencyText(initialCurrency) && isZarCurrencyText(currency)
+    if (convertsToZar) {
+      setIsSaving(false)
+      const confirmed = await requestConfirm({
+        title: 'Convert to rand?',
+        message:
+          'This receipt is currently in another currency. Changing the currency to ZAR counts its total and line items as rand. Confirm that you have converted the amounts to rand first.',
+        confirmLabel: 'Converted to rand',
+      })
+      if (!confirmed) return
+      setIsSaving(true)
+    }
+    const patchOptions = convertsToZar ? { confirmCurrencyConversion: true } : undefined
     setIsSaving(true)
     try {
       if (hasPaidSplits || !hasStructure) {
         // Metadata-only edit: never touch items or assignments.
-        await patchReceipt(receiptId, {
-          nickname: nickname || null,
-          merchant_name: merchantName || null,
-          total_amount:
-            hasPaidSplits || totalAmount.trim() === '' ? undefined : parsedTotal.ok ? parsedTotal.text : undefined,
-          currency: currency || null,
-        })
+        await patchReceipt(
+          receiptId,
+          {
+            nickname: nickname || null,
+            merchant_name: merchantName || null,
+            total_amount:
+              hasPaidSplits || totalAmount.trim() === '' ? undefined : parsedTotal.ok ? parsedTotal.text : undefined,
+            currency: currency || null,
+          },
+          patchOptions,
+        )
       } else {
         // Atomic save: items and assignments in one request, receipt stays assigned.
-        const assignmentPayload = buildAssignmentPayload(
-          items.map((item) => ({
-            key: item.key,
-            assignees: assigneesFromState(item.assignState, memberIds),
-          })),
-        )
-        if (!assignmentPayload.ok) {
-          addToast('error', assignmentPayload.error)
-          return
-        }
         const itemsPayload = {
           paid_by: paidBy,
-          items: items.map((item, index) => ({
-            description: item.description || 'Item',
-            amount: (parseFloat(item.final_line_total) || 0).toFixed(2),
-            quantity: parseInt(item.quantity) || 1,
-            price_per_unit: item.price_per_unit || null,
-            line_subtotal: item.line_subtotal || null,
-            line_discount: item.line_discount || '0.00',
-            final_line_total: item.final_line_total || null,
-            shares: assignmentPayload.assignments[index].shares,
-          })),
+          items: items.map((item) => {
+            const assignees = assigneesFromState(item.assignState, memberIds)
+            return {
+              description: item.description || 'Item',
+              amount: (parseFloat(item.final_line_total) || 0).toFixed(2),
+              quantity: parseInt(item.quantity) || 1,
+              price_per_unit: item.price_per_unit || null,
+              line_subtotal: item.line_subtotal || null,
+              line_discount: item.line_discount || '0.00',
+              final_line_total: item.final_line_total || null,
+              shares: sharesFromAssignees(assignees),
+            }
+          }),
         }
         const receiptPayload = {
           nickname: nickname || null,
@@ -685,7 +703,7 @@ export function useReceiptDetailModal(
         }
         try {
           await updateReceiptItems(receiptId, itemsPayload)
-          await patchReceipt(receiptId, receiptPayload)
+          await patchReceipt(receiptId, receiptPayload, patchOptions)
         } catch (saveError) {
           const detail = getBalanceChangeDetail(saveError)
           if (!detail) throw saveError
@@ -721,7 +739,7 @@ export function useReceiptDetailModal(
     setIsSaving(true)
     try {
       await updateReceiptItems(receiptId, itemsPayload, true)
-      await patchReceipt(receiptId, receiptPayload, true)
+      await patchReceipt(receiptId, receiptPayload, { confirmBalanceChange: true, confirmCurrencyConversion: true })
       addToast('success', 'Receipt updated')
       await loadHistory()
       closeReceiptModal(true)
