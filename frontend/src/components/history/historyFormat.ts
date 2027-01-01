@@ -24,12 +24,15 @@ export function formatHistoryTime(ts: string) {
   return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
 }
 
-export type SplitMode = 'equal' | 'full' | 'percentage'
+export type SplitMode = 'equal' | 'full' | 'percentage' | 'exact' | 'shares'
 export type RequestConfirm = (options: ConfirmDialogOptions) => Promise<boolean>
 
+const KNOWN_SPLIT_MODES: SplitMode[] = ['equal', 'full', 'percentage', 'exact', 'shares']
+
 export function toSplitMode(value: string): SplitMode {
-  if (value === 'equal' || value === 'full' || value === 'percentage') {
-    return value
+  const normalized = value.toLowerCase()
+  if (KNOWN_SPLIT_MODES.includes(normalized as SplitMode)) {
+    return normalized as SplitMode
   }
   return 'equal'
 }

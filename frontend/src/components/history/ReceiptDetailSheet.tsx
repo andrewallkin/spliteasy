@@ -9,19 +9,23 @@ import {
   unmarkReceiptPaid,
   updateReceiptItems,
 } from '@/api/groups'
-import { api } from '@/api/client'
-import { TotalGapBanner } from '@/components/receipt/TotalGapBanner'
 import { BottomSheet } from '@/components/ui/BottomSheet'
 import { Button } from '@/components/ui/Button'
 import { Field, microLabelClassName } from '@/components/ui/Field'
 import { Input } from '@/components/ui/Input'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
 import { PlusIcon, TrashIcon, WarningIcon } from '@/components/ui/icons'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
-import { Select } from '@/components/ui/Select'
 import { TypeBadge } from '@/components/ui/TypeBadge'
 import { useAuth } from '@/context/AuthContext'
 import { useToast } from '@/context/ToastContext'
+import {
+  ItemAssignControls,
+  assigneesFromState,
+  assignStateFor,
+  type ItemAssignState,
+} from '@/components/receipt/ItemAssignControls'
+import { TotalGapBanner } from '@/components/receipt/TotalGapBanner'
+import { buildAssignmentPayload, assigneesFromSaved } from '@/lib/assignmentPayload'
 import type {
   GroupHistoryEntrySplitLine,
   GroupHistoryItem,
@@ -30,12 +34,14 @@ import type {
   OCRLineItem,
 } from '@/types/models'
 import { DEFAULT_CURRENCY, formatCurrency } from '@/utils/currency'
-import { getErrorMessage } from '@/utils/errors'
+import { getBalanceChangeDetail, getErrorMessage } from '@/utils/errors'
+import { allocateEqual, toCents } from '@/utils/allocation'
+import { isMoneyTextValid, parseMoneyInput } from '@/utils/money'
 
 import { formatHistoryDate, formatHistoryTime, type RequestConfirm } from './historyFormat'
 import { MarkPaidButtons, SplitLineRow } from './historyShared'
 
-type ReceiptItemDraft = {
+export type ReceiptItemDraft = {
   key: string
   description: string
   quantity: string
@@ -44,11 +50,15 @@ type ReceiptItemDraft = {
   line_discount: string
   final_line_total: string
   confidence: number
-  assignee: string
+  /** Members sharing this item; one = full, two or more = equal. */
+  assignees: string[]
+  assignState: ItemAssignState
   isManual: boolean
 }
 
-function itemDraftFromOCR(item: OCRLineItem, index: number): ReceiptItemDraft {
+function itemDraftFromOCR(item: OCRLineItem, index: number, memberIds: string[]): ReceiptItemDraft {
+  const assignees = assigneesFromSaved(item.assignments)
+  const fallback = assignees.length > 0 ? assignees : [...memberIds]
   return {
     key: item.id || String(index),
     description: item.description,
@@ -58,12 +68,13 @@ function itemDraftFromOCR(item: OCRLineItem, index: number): ReceiptItemDraft {
     line_discount: item.line_discount ?? '0.00',
     final_line_total: item.final_line_total ?? item.amount,
     confidence: item.confidence ?? 1,
-    assignee: item.assignee ?? 'split',
+    assignees: fallback,
+    assignState: assignStateFor({ assignees: fallback }, memberIds.map((user_id) => ({ user_id }))),
     isManual: false,
   }
 }
 
-function blankReceiptItem(key: string): ReceiptItemDraft {
+function blankReceiptItem(key: string, memberIds: string[]): ReceiptItemDraft {
   return {
     key,
     description: '',
@@ -73,9 +84,18 @@ function blankReceiptItem(key: string): ReceiptItemDraft {
     line_discount: '0.00',
     final_line_total: '0.00',
     confidence: 1,
-    assignee: 'split',
+    assignees: [...memberIds],
+    assignState: { mode: 'all', selected: [...memberIds] },
     isManual: true,
   }
+}
+
+function isAssignStateAll(state: ItemAssignState, memberIds: string[]): boolean {
+  return (
+    state.mode === 'all' ||
+    (state.selected.length === memberIds.length &&
+      memberIds.every((id) => state.selected.includes(id)))
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -98,9 +118,11 @@ export function ReceiptDetailModal({
   onNicknameChange,
   onMerchantNameChange,
   onTotalAmountChange,
+  onTotalAmountBlur,
   onCurrencyChange,
   onPaidByChange,
   onItemChange,
+  onItemAssignChange,
   onItemDelete,
   onItemAdd,
   onSave,
@@ -130,9 +152,11 @@ export function ReceiptDetailModal({
   onNicknameChange: (v: string) => void
   onMerchantNameChange: (v: string) => void
   onTotalAmountChange: (v: string) => void
+  onTotalAmountBlur: () => void
   onCurrencyChange: (v: string) => void
   onPaidByChange: (v: string) => void
   onItemChange: (key: string, patch: Partial<ReceiptItemDraft>) => void
+  onItemAssignChange: (key: string, next: ItemAssignState) => void
   onItemDelete: (key: string) => void
   onItemAdd: () => void
   onSave: () => void
@@ -140,6 +164,8 @@ export function ReceiptDetailModal({
   receiptSplits?: GroupHistoryEntrySplitLine[]
   canMarkPaid?: boolean
   canUndoMarkPaid?: boolean
+  markPaidAmount?: string | null
+  myShareAmount?: string | null
   hasPaidSplits?: boolean
   isMarkPaidLoading?: boolean
   onMarkPaid?: () => void
@@ -147,48 +173,35 @@ export function ReceiptDetailModal({
   historyItem?: GroupHistoryItem | null
   currentUserId?: string
 }) {
-  const me = members[0]
-  const partner = members[1]
+  const memberIds = useMemo(() => members.map((member) => member.user_id), [members])
 
+  // Per-member share summary using the same largest-remainder rules as the backend.
   const splitSummary = useMemo(() => {
-    if (!me || !partner) return null
-    let meShare = 0
-    let partnerShare = 0
+    if (members.length === 0) return null
+    const shares: Record<string, number> = {}
+    for (const member of members) shares[member.user_id] = 0
     for (const item of items) {
-      const total = parseFloat(item.final_line_total) || 0
-      if (item.assignee === me.user_id) {
-        meShare += total
-      } else if (item.assignee === partner.user_id) {
-        partnerShare += total
-      } else {
-        meShare += total / 2
-        partnerShare += total / 2
+      const total = toCents(item.final_line_total) ?? 0
+      const assignees = item.assignState
+        ? assigneesFromState(item.assignState, memberIds)
+        : item.assignees
+      if (assignees.length === 0) continue
+      const allocated = allocateEqual(total, assignees)
+      for (const uid of assignees) {
+        if (shares[uid] === undefined) continue
+        shares[uid] += allocated[uid] ?? 0
       }
     }
-
-    let meOwes = meShare
-    let partnerOwes = partnerShare
-    if (paidBy === me.user_id) {
-      meOwes = 0
-    } else if (paidBy === partner.user_id) {
-      partnerOwes = 0
+    const owes: Record<string, number> = {}
+    for (const member of members) {
+      owes[member.user_id] = member.user_id === paidBy ? 0 : shares[member.user_id]
     }
-
-    return {
-      meShare,
-      partnerShare,
-      meOwes,
-      partnerOwes,
-    }
-  }, [items, me, paidBy, partner])
+    return { shares, owes }
+  }, [items, members, memberIds, paidBy])
 
   const receiptHistory = historyItem?.type === 'receipt' ? (historyItem.data as GroupHistoryReceiptData) : null
   const paidByLabel = receiptHistory?.paid_by ?? members.find((m) => m.user_id === paidBy)?.display_name ?? ''
-  const assignOptions = [
-    { value: me?.user_id ?? 'me', label: me?.display_name ?? 'Me' },
-    { value: 'split', label: 'Split' },
-    { value: partner?.user_id ?? 'partner', label: partner?.display_name ?? 'Partner' },
-  ]
+  const nonZar = currency.trim() !== '' && currency.trim().toUpperCase() !== 'ZAR'
 
   const footer = !isLoading ? (
     <div className="flex flex-wrap justify-end gap-2">
@@ -202,7 +215,12 @@ export function ReceiptDetailModal({
       <Button variant="soft-danger" onClick={onDelete} disabled={isSaving || isDeleting} size="sm">
         {isDeleting ? 'Deleting...' : 'Delete Receipt'}
       </Button>
-      <Button variant="dark" onClick={onSave} disabled={isSaving || isDeleting} size="sm">
+      <Button
+        variant="dark"
+        onClick={onSave}
+        disabled={isSaving || isDeleting || !canSaveReceipt(items)}
+        size="sm"
+      >
         {isSaving ? 'Saving...' : hasPaidSplits ? 'Save details' : 'Save Changes'}
       </Button>
     </div>
@@ -248,6 +266,13 @@ export function ReceiptDetailModal({
             )}
           </div>
 
+          {nonZar && (
+            <p className="rounded-2xl border-[1.5px] border-orange-200 bg-orange-50/60 px-3 py-2 text-xs font-semibold leading-5 text-orange-700">
+              This receipt is in {currency}. SplitEasy balances use ZAR — convert the amounts to rand
+              and change the currency to ZAR before assigning.
+            </p>
+          )}
+
           <div className="space-y-3">
             <Field label="Nickname" htmlFor="receiptNickname">
               <Input id="receiptNickname" value={nickname} onChange={(e) => onNicknameChange(e.target.value)} placeholder="e.g. Groceries" disabled={isSaving || isDeleting} />
@@ -256,19 +281,36 @@ export function ReceiptDetailModal({
               <Input id="receiptMerchant" value={merchantName} onChange={(e) => onMerchantNameChange(e.target.value)} disabled={isSaving || isDeleting} />
             </Field>
             <div className="grid grid-cols-2 gap-3">
-              <Field label="Total Amount" htmlFor="receiptTotal">
-                <Input id="receiptTotal" inputMode="decimal" value={totalAmount} onChange={(e) => onTotalAmountChange(e.target.value)} disabled={isSaving || isDeleting || hasPaidSplits} />
+              <Field
+                label="Total Amount"
+                htmlFor="receiptTotal"
+                error={totalAmount.trim() !== '' && !isMoneyTextValid(totalAmount) ? 'Amount must have at most 2 decimal places' : undefined}
+              >
+                <Input
+                  id="receiptTotal"
+                  inputMode="decimal"
+                  value={totalAmount}
+                  onChange={(e) => onTotalAmountChange(e.target.value)}
+                  onBlur={onTotalAmountBlur}
+                  disabled={isSaving || isDeleting || hasPaidSplits}
+                />
               </Field>
               <Field label="Currency" htmlFor="receiptCurrency">
                 <Input id="receiptCurrency" value={currency} onChange={(e) => onCurrencyChange(e.target.value)} maxLength={6} disabled={isSaving || isDeleting} />
               </Field>
             </div>
             <Field label="Paid by" htmlFor="receiptPaidBy">
-              <Select id="receiptPaidBy" value={paidBy} onChange={(e) => onPaidByChange(e.target.value)} disabled={isSaving || isDeleting || hasPaidSplits}>
+              <select
+                id="receiptPaidBy"
+                value={paidBy}
+                onChange={(e) => onPaidByChange(e.target.value)}
+                disabled={isSaving || isDeleting || hasPaidSplits}
+                className="h-12 w-full rounded-2xl border-[1.5px] border-field-border bg-field px-4 text-base text-ink outline-none transition-all duration-200 focus:border-pastel-purple focus:bg-white focus:ring-4 focus:ring-pastel-lavender/35 disabled:opacity-60"
+              >
                 {members.map((m) => (
                   <option key={m.user_id} value={m.user_id}>{m.display_name}</option>
                 ))}
-              </Select>
+              </select>
             </Field>
           </div>
 
@@ -326,13 +368,19 @@ export function ReceiptDetailModal({
                     </Field>
                   </div>
 
-                  <Field label="Assign to">
-                    <SegmentedControl
-                      value={item.assignee}
-                      onChange={(value) => onItemChange(item.key, { assignee: value })}
-                      options={assignOptions}
+                  <Field
+                    label="Assign to"
+                    error={
+                      item.assignState.mode === 'custom' && item.assignState.selected.length === 0
+                        ? 'Choose at least one person'
+                        : undefined
+                    }
+                  >
+                    <ItemAssignControls
+                      value={item.assignState}
+                      members={members}
                       disabled={isSaving || isDeleting}
-                      size="sm"
+                      onChange={(next) => onItemAssignChange(item.key, next)}
                     />
                   </Field>
                 </div>
@@ -350,33 +398,36 @@ export function ReceiptDetailModal({
             </button>
           </div>
 
-          {splitSummary && me && partner && (
+          {splitSummary && (
             <div className="rounded-2xl bg-surface-secondary p-3 text-sm text-ink-secondary">
               <p className="mb-1 text-[10px] font-bold uppercase tracking-wide text-ink-tertiary">Split Summary</p>
-              <p className="mb-1 text-[10px] font-bold uppercase tracking-wide text-ink-tertiary">Allocation</p>
-              <div className="flex justify-between">
-                <span>{partner.display_name} share</span>
-                <span className="font-semibold tabular-nums text-ink">{formatCurrency(splitSummary.partnerShare, currency || DEFAULT_CURRENCY)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>{me.display_name} share</span>
-                <span className="font-semibold tabular-nums text-ink">{formatCurrency(splitSummary.meShare, currency || DEFAULT_CURRENCY)}</span>
-              </div>
-              <p className="mb-1 pt-1 text-[10px] font-bold uppercase tracking-wide text-ink-tertiary">Owes</p>
-              <div className="flex justify-between">
-                <span>{partner.display_name} owes</span>
-                <span className="font-semibold tabular-nums text-ink">{formatCurrency(splitSummary.partnerOwes, currency || DEFAULT_CURRENCY)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>{me.display_name} owes</span>
-                <span className="font-semibold tabular-nums text-ink">{formatCurrency(splitSummary.meOwes, currency || DEFAULT_CURRENCY)}</span>
-              </div>
+              <p className="mb-1 text-[10px] font-bold uppercase tracking-wide text-ink-tertiary">Owes</p>
+              {members.map((member) => (
+                <div key={member.user_id} className="flex justify-between">
+                  <span>{member.display_name} owes</span>
+                  <span className="font-semibold tabular-nums text-ink">
+                    {formatCurrency((splitSummary.owes[member.user_id] ?? 0) / 100, currency || DEFAULT_CURRENCY)}
+                  </span>
+                </div>
+              ))}
             </div>
           )}
         </div>
       )}
     </BottomSheet>
   )
+}
+
+function canSaveReceipt(items: ReceiptItemDraft[]): boolean {
+  if (items.length === 0) return false
+  const moneyOk = items.every(
+    (item) =>
+      isMoneyTextValid(item.final_line_total) &&
+      isMoneyTextValid(item.price_per_unit) &&
+      isMoneyTextValid(item.line_discount),
+  )
+  if (!moneyOk) return false
+  return items.every((item) => item.assignState.selected.length > 0)
 }
 
 
@@ -408,8 +459,13 @@ export function useReceiptDetailModal(
   const [nextItemKey, setNextItemKey] = useState(0)
   const [canMarkPaid, setCanMarkPaid] = useState(false)
   const [myShareAmount, setMyShareAmount] = useState<string | null>(null)
+  const [markPaidAmount, setMarkPaidAmount] = useState<string | null>(null)
   const [receiptSplits, setReceiptSplits] = useState<GroupHistoryEntrySplitLine[]>([])
   const [payerDisplayName, setPayerDisplayName] = useState<string | null>(null)
+  /** Snapshot of the loaded state, used to detect metadata-only edits. */
+  const [initialItems, setInitialItems] = useState<ReceiptItemDraft[]>([])
+  const [initialPaidBy, setInitialPaidBy] = useState('')
+  const [initialCurrency, setInitialCurrency] = useState('')
 
   async function openReceiptModal(item: GroupHistoryItem) {
     if (item.type !== 'receipt') return
@@ -424,23 +480,30 @@ export function useReceiptDetailModal(
     setCurrency(data.currency ?? 'ZAR')
     setCanMarkPaid(Boolean(data.can_mark_paid))
     setMyShareAmount(data.my_share_amount ?? null)
+    setMarkPaidAmount(data.mark_paid_amount ?? null)
     setReceiptSplits(data.splits ?? [])
     setPayerDisplayName(data.paid_by ?? null)
+    setInitialCurrency(data.currency ?? 'ZAR')
 
     try {
       const [ocrItems, groupMembers] = await Promise.all([
         getReceiptItems(item.id),
         getGroupMembers(item.group_id),
       ])
-      setItems(ocrItems.map((it, i) => itemDraftFromOCR(it, i)))
+      const memberIds = groupMembers.map((member) => member.user_id)
+      const drafts = ocrItems.map((it, i) => itemDraftFromOCR(it, i, memberIds))
+      setItems(drafts)
+      setInitialItems(drafts)
       setNextItemKey(ocrItems.length)
       setMembers(groupMembers)
       const storedPaidBy = data.paid_by_user_id as string | null | undefined
       if (storedPaidBy) {
         setPaidBy(storedPaidBy)
       } else if (groupMembers.length > 0) {
+        // Fall back to the uploader (the balances service does the same).
         setPaidBy(groupMembers[0].user_id)
       }
+      setInitialPaidBy(storedPaidBy ?? (groupMembers.length > 0 ? groupMembers[0].user_id : ''))
     } catch (error) {
       addToast('error', getErrorMessage(error, 'Unable to load receipt details'))
     } finally {
@@ -457,6 +520,7 @@ export function useReceiptDetailModal(
     setMembers([])
     setCanMarkPaid(false)
     setMyShareAmount(null)
+    setMarkPaidAmount(null)
     setReceiptSplits([])
     setPayerDisplayName(null)
   }
@@ -479,6 +543,16 @@ export function useReceiptDetailModal(
     )
   }
 
+  function onItemAssignChange(key: string, next: ItemAssignState) {
+    setItems((prev) =>
+      prev.map((it) =>
+        it.key === key
+          ? { ...it, assignState: next, assignees: assigneesFromState(next, members.map((m) => m.user_id)) }
+          : it,
+      ),
+    )
+  }
+
   function onItemDelete(key: string) {
     setItems((prev) => prev.filter((it) => it.key !== key))
   }
@@ -486,64 +560,128 @@ export function useReceiptDetailModal(
   function onItemAdd() {
     const key = String(nextItemKey)
     setNextItemKey((k) => k + 1)
-    setItems((prev) => [...prev, blankReceiptItem(key)])
+    setItems((prev) => [
+      ...prev,
+      blankReceiptItem(key, members.map((member) => member.user_id)),
+    ])
+  }
+
+  function onTotalAmountBlur() {
+    const parsed = parseMoneyInput(totalAmount)
+    if (parsed.ok) {
+      setTotalAmount(parsed.text)
+    }
+  }
+
+  function structuralChange(
+    drafts: ReceiptItemDraft[],
+    originals: ReceiptItemDraft[],
+    newPaidBy: string,
+    originalPaidBy: string,
+    newCurrency: string,
+    originalCurrency: string,
+  ): boolean {
+    if (drafts.length !== originals.length) return true
+    const originalByKey = new Map(originals.map((item) => [item.key, item]))
+    const memberIds = members.map((member) => member.user_id)
+    for (const draft of drafts) {
+      const original = originalByKey.get(draft.key)
+      if (!original) return true
+      if (draft.description !== original.description) return true
+      if (draft.final_line_total !== original.final_line_total) return true
+      if (draft.quantity !== original.quantity) return true
+      if (draft.price_per_unit !== original.price_per_unit) return true
+      if (draft.line_subtotal !== original.line_subtotal) return true
+      if (draft.line_discount !== original.line_discount) return true
+      const draftAll = isAssignStateAll(draft.assignState, memberIds)
+      const originalAll = isAssignStateAll(original.assignState, memberIds)
+      if (draftAll !== originalAll) return true
+      const draftAssignees = assigneesFromState(draft.assignState, memberIds)
+      const originalAssignees = assigneesFromState(original.assignState, memberIds)
+      if (draftAssignees.join('|') !== originalAssignees.join('|')) return true
+    }
+    if (newPaidBy !== originalPaidBy) return true
+    if (newCurrency !== originalCurrency) return true
+    return false
   }
 
   async function onSave() {
     if (!receiptId) return
-    setIsSaving(true)
-    try {
-      await patchReceipt(receiptId, {
-        nickname: nickname || null,
-        merchant_name: merchantName || null,
-        total_amount: hasPaidSplits ? undefined : (totalAmount ? parseFloat(totalAmount) : null),
-        currency: currency || null,
-      })
-
-      if (hasPaidSplits) {
-        addToast('success', 'Receipt updated')
-        await loadHistory()
-        closeReceiptModal(true)
+    const memberIds = members.map((member) => member.user_id)
+    if (items.length === 0) {
+      addToast('error', 'Add at least one line item')
+      return
+    }
+    for (const item of items) {
+      if (item.assignState.mode === 'custom' && item.assignState.selected.length === 0) {
+        addToast('error', 'Choose at least one person for every item')
         return
       }
-
-      // 2. Update line items
-      const itemsPayload = items.map((item) => ({
-        description: item.description || 'Item',
-        amount: parseFloat(item.final_line_total) || 0,
-        quantity: parseInt(item.quantity) || 1,
-        price_per_unit: parseFloat(item.price_per_unit) || null,
-        line_subtotal: parseFloat(item.line_subtotal) || null,
-        line_discount: parseFloat(item.line_discount) || 0,
-        final_line_total: parseFloat(item.final_line_total) || null,
-      }))
-      await updateReceiptItems(receiptId, { items: itemsPayload })
-
-      // 3. Re-fetch saved items for IDs
-      const savedItems = await getReceiptItems(receiptId)
-
-      // 4. Re-assign using fresh IDs
-      const me = members[0]
-      const partner = members[1]
-      if (me && partner && savedItems.length > 0 && paidBy) {
-        const partnerId = paidBy === me.user_id ? partner.user_id : me.user_id
-        const assignments = savedItems.map((saved, index) => {
-          const draft = items[index]
-          const assignee = draft?.assignee ?? 'split'
-          if (assignee === me.user_id || assignee === partner.user_id) {
-            return { line_item_id: saved.id, shares: [{ user_id: assignee, share_type: 'full' }] }
-          }
-          return {
-            line_item_id: saved.id,
-            shares: [
-              { user_id: paidBy, share_type: 'equal' },
-              { user_id: partnerId, share_type: 'equal' },
-            ],
-          }
-        })
-        await api.post(`/receipts/${receiptId}/assign`, { paid_by: paidBy, assignments })
+      if (!isMoneyTextValid(item.final_line_total) || !isMoneyTextValid(item.price_per_unit)) {
+        addToast('error', 'Amounts must have at most 2 decimal places')
+        return
       }
-
+    }
+    const parsedTotal = parseMoneyInput(totalAmount)
+    if (!parsedTotal.ok && totalAmount.trim() !== '') {
+      addToast('error', parsedTotal.error)
+      return
+    }
+    if (!paidBy) {
+      addToast('error', 'Select who paid')
+      return
+    }
+    const hasStructure = structuralChange(
+      items,
+      initialItems,
+      paidBy,
+      initialPaidBy,
+      currency,
+      initialCurrency,
+    )
+    setIsSaving(true)
+    try {
+      if (hasPaidSplits || !hasStructure) {
+        // Metadata-only edit: never touch items or assignments.
+        await patchReceipt(receiptId, {
+          nickname: nickname || null,
+          merchant_name: merchantName || null,
+          total_amount:
+            hasPaidSplits || totalAmount.trim() === '' ? undefined : parsedTotal.ok ? parsedTotal.text : undefined,
+          currency: currency || null,
+        })
+      } else {
+        // Atomic save: items and assignments in one request, receipt stays assigned.
+        const assignmentPayload = buildAssignmentPayload(
+          items.map((item) => ({
+            key: item.key,
+            assignees: assigneesFromState(item.assignState, memberIds),
+          })),
+        )
+        if (!assignmentPayload.ok) {
+          addToast('error', assignmentPayload.error)
+          return
+        }
+        await updateReceiptItems(receiptId, {
+          paid_by: paidBy,
+          items: items.map((item, index) => ({
+            description: item.description || 'Item',
+            amount: (parseFloat(item.final_line_total) || 0).toFixed(2),
+            quantity: parseInt(item.quantity) || 1,
+            price_per_unit: item.price_per_unit || null,
+            line_subtotal: item.line_subtotal || null,
+            line_discount: item.line_discount || '0.00',
+            final_line_total: item.final_line_total || null,
+            shares: assignmentPayload.assignments[index].shares,
+          })),
+        })
+        await patchReceipt(receiptId, {
+          nickname: nickname || null,
+          merchant_name: merchantName || null,
+          total_amount: totalAmount.trim() === '' ? null : parsedTotal.ok ? parsedTotal.text : null,
+          currency: currency || null,
+        })
+      }
       addToast('success', 'Receipt updated')
       await loadHistory()
       closeReceiptModal(true)
@@ -562,13 +700,33 @@ export function useReceiptDetailModal(
       confirmLabel: 'Delete receipt',
     })
     if (!confirmed) return
+    await deleteWithConfirmation()
+  }
+
+  async function deleteWithConfirmation(confirmBalanceChange = false) {
     setIsDeleting(true)
     try {
-      await deleteReceipt(receiptId)
+      await deleteReceipt(receiptId, confirmBalanceChange)
       addToast('success', 'Receipt deleted')
       closeReceiptModal(true)
       await loadHistory()
     } catch (error) {
+      const detail = getBalanceChangeDetail(error)
+      if (detail) {
+        setIsDeleting(false)
+        const lines = detail.changes
+          .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
+          .join('\n')
+        const confirmed = await requestConfirm({
+          title: 'This changes balances',
+          message: `${detail.message}\n\n${lines}`,
+          confirmLabel: 'Delete anyway',
+        })
+        if (confirmed) {
+          await deleteWithConfirmation(true)
+        }
+        return
+      }
       addToast('error', getErrorMessage(error, 'Unable to delete receipt'))
     } finally {
       setIsDeleting(false)
@@ -577,17 +735,24 @@ export function useReceiptDetailModal(
 
   async function onMarkReceiptPaid() {
     if (!groupId || !receiptId) return
+    const recorded = Number(markPaidAmount ?? myShareAmount ?? 0)
+    const share = Number(myShareAmount ?? 0)
+    let message = `Record that you paid ${payerDisplayName ?? 'them'} ${formatCurrency(recorded, currency || undefined)} for ${nickname || merchantName || 'this receipt'}?`
+    if (share > recorded) {
+      message = `Your share is ${formatCurrency(share, currency || undefined)}. Based on current balances, ${formatCurrency(recorded, currency || undefined)} will be recorded.`
+    }
     const confirmed = await requestConfirm({
       title: 'Mark as paid?',
-      message: `Record that you paid ${payerDisplayName ?? 'them'} ${formatCurrency(Number(myShareAmount ?? 0), currency || undefined)} for ${nickname || merchantName || 'this receipt'}?`,
+      message,
       confirmLabel: 'Mark as paid',
     })
     if (!confirmed) return
     setIsMarkPaidLoading(true)
     try {
-      const updated = await markReceiptPaid(groupId, receiptId)
+      const updated = await markReceiptPaid(groupId, receiptId, String(markPaidAmount ?? myShareAmount ?? ''))
       setCanMarkPaid(Boolean(updated.can_mark_paid))
       setMyShareAmount(updated.my_share_amount ?? null)
+      setMarkPaidAmount(updated.mark_paid_amount ?? null)
       setReceiptSplits(updated.splits.map((line) => ({
         user_id: line.user_id,
         display_name: line.display_name,
@@ -618,6 +783,7 @@ export function useReceiptDetailModal(
       const updated = await unmarkReceiptPaid(groupId, receiptId)
       setCanMarkPaid(Boolean(updated.can_mark_paid))
       setMyShareAmount(updated.my_share_amount ?? null)
+      setMarkPaidAmount(updated.mark_paid_amount ?? null)
       setReceiptSplits(updated.splits.map((line) => ({
         user_id: line.user_id,
         display_name: line.display_name,
@@ -659,6 +825,7 @@ export function useReceiptDetailModal(
     canMarkPaid,
     canUndoMarkPaid,
     myShareAmount,
+    markPaidAmount,
     payerDisplayName,
     hasPaidSplits,
     nextItemKey,
@@ -670,8 +837,10 @@ export function useReceiptDetailModal(
     openReceiptModal,
     closeReceiptModal,
     onItemChange,
+    onItemAssignChange,
     onItemDelete,
     onItemAdd,
+    onTotalAmountBlur,
     onSave,
     onDelete,
     onMarkReceiptPaid,

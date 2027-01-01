@@ -39,6 +39,10 @@ class ManualEntrySplit(Base):
             "percentage IS NULL OR (percentage >= 0 AND percentage <= 100)",
             name="ck_manual_entry_splits_percentage_range",
         ),
+        CheckConstraint(
+            "weight IS NULL OR weight > 0",
+            name="ck_manual_entry_splits_weight_positive",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -50,6 +54,7 @@ class ManualEntrySplit(Base):
     )
     amount: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     percentage: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    weight: Mapped[Decimal | None] = mapped_column(Numeric(7, 2), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

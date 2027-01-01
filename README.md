@@ -1,20 +1,21 @@
 # SplitEasy
 
-SplitEasy is a full-stack bill-splitting app for **two-member groups**. Upload receipt photos for OCR review, log manual expenses, record settlements, and see who owes whom. The Python package in `backend/pyproject.toml` is named `splitwise-api`; the product name is SplitEasy.
+SplitEasy is a full-stack bill-splitting app for **groups of two or more members** (with no fixed maximum). Upload receipt photos for OCR review, log manual expenses, record settlements, and see who owes whom. The Python package in `backend/pyproject.toml` is named `splitwise-api`; the product name is SplitEasy.
 
 ![Group balances and suggested settlements](docs/images/hero.png)
 
 ## Overview
 
-A user creates a group and invites one other person (by email or a six-character join code). The API enforces the two-member limit. Members upload receipts (OpenRouter structured OCR), assign line items, add manual entries, and record settlements. Balances combine assigned receipts, manual splits, and settlement history. See [docs/balance-calculation.md](docs/balance-calculation.md) for how net amounts are computed.
+A user creates a group and invites any number of other people (by email or a six-character join code). Members upload receipts (OpenRouter structured OCR), assign line items, add manual entries, and record settlements. Balances combine assigned receipts, manual splits, and settlement history. See [docs/balance-calculation.md](docs/balance-calculation.md) for how net amounts are computed.
 
 ## Features
 
-- **Two-person groups** with owner/member roles, invitations, and join codes
+- **Groups of 2+ members** with owner/member roles, invitations, and join codes
 - **Receipt OCR** via OpenRouter (`OPENROUTER_MODEL`, default `google/gemini-2.5-flash`)
 - **Line-item assignment** before a receipt affects balances
-- **Manual expenses** with equal, full, or percentage splits
+- **Manual expenses** with equal, full, percentage, exact-amount, and shares splits in any group size
 - **Settlements** and suggested payoffs between members
+- **ZAR balances**: foreign-currency receipts are kept but excluded until converted
 - **JWT access tokens** plus HttpOnly refresh cookies on `/api/auth`
 
 ## Screenshots
@@ -114,4 +115,4 @@ Core surface area: `/api/auth`, `/api/users`, `/api/groups` (members, balances, 
 | Migrate (dev compose) | `make migrate` |
 | Standalone migrate | `docker compose -f docker-compose.standalone.yml exec backend bash /app/run_migrations.sh` |
 
-GitHub Actions (`.github/workflows/ci.yml`) runs backend pytest and frontend lint on pull requests. `.github/workflows/deploy.yml` builds and pushes Docker images on `main`; it does not deploy or migrate.
+GitHub Actions (`.github/workflows/ci.yml`) runs backend pytest (against a Postgres service container) and frontend lint, type-check, and unit tests on pull requests. `.github/workflows/deploy.yml` builds and pushes Docker images on `main`; it does not deploy or migrate.

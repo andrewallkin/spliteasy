@@ -39,6 +39,8 @@ class GroupMemberOut(BaseModel):
 class BalanceItem(BaseModel):
     user_id: uuid.UUID
     net_amount: Decimal = Field(..., decimal_places=2)
+    display_name: str | None = None
+    is_former_member: bool = False
 
 
 class SuggestedSettlement(BaseModel):

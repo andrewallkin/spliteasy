@@ -19,6 +19,13 @@ import { groupTheme } from '@/lib/theme'
 import type { GroupBalanceResponse, GroupMember, SuggestedSettlement } from '@/types/models'
 import { formatCurrency } from '@/utils/currency'
 import { getErrorMessage } from '@/utils/errors'
+import { parseMoneyInput } from '@/utils/money'
+
+type CounterpartyOption = {
+  user_id: string
+  display_name: string
+  isFormer?: boolean
+}
 
 export function SettlePage() {
   const { id = '' } = useParams()
@@ -36,7 +43,6 @@ export function SettlePage() {
   // Multi-user state
   const [selectedCounterparty, setSelectedCounterparty] = useState('')
 
-  const isMultiUser = members.length > 2
   const partner = members.find((m) => m.user_id !== user?.id)
 
   const myBalance = balance?.balances.find((b) => b.user_id === user?.id)
@@ -91,6 +97,13 @@ export function SettlePage() {
     void load()
   }, [id, user?.id, addToast])
 
+  // The most that can be recorded without reversing either balance's sign.
+  function maxAmountFor(payerId: string, receiverId: string): number {
+    const payerNet = Number(balance?.balances.find((b) => b.user_id === payerId)?.net_amount ?? 0)
+    const receiverNet = Number(balance?.balances.find((b) => b.user_id === receiverId)?.net_amount ?? 0)
+    return Math.max(0, Math.min(Math.abs(payerNet), receiverNet))
+  }
+
   // Update amount when counterparty changes (multi-user)
   function onCounterpartyChange(counterpartyId: string) {
     setSelectedCounterparty(counterpartyId)
@@ -101,27 +114,40 @@ export function SettlePage() {
     )
     if (match) {
       setAmount(Number(match.amount).toFixed(2))
+      return
+    }
+    if (!user) return
+    // Pre-fill the largest amount that can be recorded in the valid direction.
+    const counterNet = Number(
+      balance?.balances.find((b) => b.user_id === counterpartyId)?.net_amount ?? 0,
+    )
+    const payerId = myNet < 0 && counterNet > 0 ? user.id : counterNet < 0 ? counterpartyId : ''
+    if (payerId) {
+      setAmount(maxAmountFor(payerId, payerId === user.id ? counterpartyId : user.id).toFixed(2))
     }
   }
 
   async function onSubmit() {
     if (!user) return
-    const parsed = Number(amount)
-    if (parsed <= 0) return
+    const parsed = parseMoneyInput(amount)
+    if (!parsed.ok) {
+      addToast('error', parsed.error)
+      return
+    }
+    if (parsed.value <= 0) return
     setIsSubmitting(true)
     try {
       let paidBy: string
       let paidTo: string
 
-      if (isMultiUser) {
+      if (members.length > 2) {
         if (!selectedCounterparty) return
         // Determine direction from balances
-        const myBal = Number(balance?.balances.find((b) => b.user_id === user.id)?.net_amount ?? 0)
-        const counterBal = Number(balance?.balances.find((b) => b.user_id === selectedCounterparty)?.net_amount ?? 0)
-        if (myBal < 0 && counterBal > 0) {
+        const counterNet = Number(balance?.balances.find((b) => b.user_id === selectedCounterparty)?.net_amount ?? 0)
+        if (myNet < 0 && counterNet > 0) {
           paidBy = user.id
           paidTo = selectedCounterparty
-        } else if (myBal > 0 && counterBal < 0) {
+        } else if (myNet > 0 && counterNet < 0) {
           paidBy = selectedCounterparty
           paidTo = user.id
         } else {
@@ -138,7 +164,7 @@ export function SettlePage() {
       await createSettlement(id, {
         paid_by: paidBy,
         paid_to: paidTo,
-        amount: parsed,
+        amount: parsed.text,
         notes: notes || null,
       })
       addToast('success', 'Settlement recorded')
@@ -159,10 +185,12 @@ export function SettlePage() {
   }
 
   if (balance?.is_settled) {
+    const hasExcluded = (balance.excluded_receipts?.length ?? 0) > 0
     return (
       <>
         <PageHeader theme={theme} tall back={`/groups/${id}`} title="Settle up" />
         <PageContent>
+          {hasExcluded && <ExcludedReceiptsBanner balance={balance} />}
           <EmptyState
             tone="success"
             icon={<CheckIcon className="h-8 w-8" />}
@@ -199,8 +227,12 @@ export function SettlePage() {
     )
   }
 
-  // --- 3+ user settle UI ---
-  if (isMultiUser) {
+  const parsedAmount = parseMoneyInput(amount)
+  const amountValid = amount.trim() !== '' && parsedAmount.ok
+  const amountValue = parsedAmount.ok ? parsedAmount.value : 0
+
+  // --- Multi-user settle UI (3+ members, or a legacy former member to settle) ---
+  if (members.length > 2 || hasFormerCounterparties(balance)) {
     // Build list of counterparties the current user can settle with
     const mySettlements = suggested.filter(
       (s) => s.from_user_id === user?.id || s.to_user_id === user?.id,
@@ -208,12 +240,44 @@ export function SettlePage() {
     const counterpartyIds = mySettlements.map((s) =>
       s.from_user_id === user?.id ? s.to_user_id : s.from_user_id,
     )
-    // Also allow manual selection of any member with opposing balance
-    const otherMembers = members.filter((m) => m.user_id !== user?.id)
+    // Also allow manual selection of any member with an opposing balance, and
+    // legacy former members with an outstanding debt or credit.
+    const options: CounterpartyOption[] = []
+    const seen = new Set<string>()
+    for (const member of members) {
+      if (member.user_id === user?.id) continue
+      const net = Number(balance?.balances.find((b) => b.user_id === member.user_id)?.net_amount ?? 0)
+      if (net !== 0) {
+        options.push({ user_id: member.user_id, display_name: member.display_name })
+        seen.add(member.user_id)
+      }
+    }
+    for (const item of balance?.balances ?? []) {
+      if (item.is_former_member && !seen.has(item.user_id) && Number(item.net_amount) !== 0) {
+        options.push({
+          user_id: item.user_id,
+          display_name: `${item.display_name ?? 'Former member'} (former member)`,
+          isFormer: true,
+        })
+        seen.add(item.user_id)
+      }
+    }
 
-    const selectedMember = members.find((m) => m.user_id === selectedCounterparty)
-    const counterBalance = Number(balance?.balances.find((b) => b.user_id === selectedCounterparty)?.net_amount ?? 0)
-    const directionValid = (myNet < 0 && counterBalance > 0) || (myNet > 0 && counterBalance < 0)
+    const selectedMember = options.find((option) => option.user_id === selectedCounterparty)
+    const counterNet = Number(balance?.balances.find((b) => b.user_id === selectedCounterparty)?.net_amount ?? 0)
+    const directionValid = (myNet < 0 && counterNet > 0) || (myNet > 0 && counterNet < 0)
+    const myId = user?.id ?? ''
+    const payerId = myNet < 0 && counterNet > 0 ? myId : selectedCounterparty
+    const receiverId = payerId === myId ? selectedCounterparty : myId
+    const maxAmount = directionValid ? maxAmountFor(payerId, receiverId) : 0
+    const overMax =
+      directionValid && parsedAmount.ok && parsedAmount.value > maxAmount + 1e-9
+    const amountError =
+      amount.trim() !== '' && !parsedAmount.ok
+        ? parsedAmount.error
+        : overMax
+          ? `The most that can be recorded here is R${maxAmount.toFixed(2)}`
+          : null
 
     return (
       <>
@@ -232,6 +296,10 @@ export function SettlePage() {
         </FloatCard>
 
         <PageContent>
+          {balance && (balance.excluded_receipts?.length ?? 0) > 0 && (
+            <ExcludedReceiptsBanner balance={balance} />
+          )}
+
           {mySettlements.length > 0 && (
             <div className="space-y-2">
               <p className="text-xs font-bold uppercase tracking-wide text-ink-tertiary">Suggested settlements</p>
@@ -272,17 +340,22 @@ export function SettlePage() {
                 onChange={(e) => onCounterpartyChange(e.target.value)}
               >
                 <option value="">Select a person</option>
-                {otherMembers.map((m) => {
-                  const isSuggested = counterpartyIds.includes(m.user_id)
+                {options.map((option) => {
+                  const isSuggested = counterpartyIds.includes(option.user_id)
                   return (
-                    <option key={m.user_id} value={m.user_id}>
-                      {m.display_name}{isSuggested ? ' (suggested)' : ''}
+                    <option key={option.user_id} value={option.user_id}>
+                      {option.display_name}{isSuggested ? ' (suggested)' : ''}
                     </option>
                   )
                 })}
               </Select>
             </Field>
-            <Field label="Settlement amount" htmlFor="settle-amount">
+            <Field
+              label="Settlement amount"
+              htmlFor="settle-amount"
+              hint={directionValid ? `Most that can be recorded: ${formatCurrency(maxAmount)}` : undefined}
+              error={amountError ?? undefined}
+            >
               <Input
                 id="settle-amount"
                 value={amount}
@@ -316,7 +389,14 @@ export function SettlePage() {
               size="lg"
               className="w-full"
               onClick={onSubmit}
-              disabled={isSubmitting || Number(amount) <= 0 || !selectedCounterparty || !directionValid}
+              disabled={
+                isSubmitting
+                || !amountValid
+                || amountValue <= 0
+                || !selectedCounterparty
+                || !directionValid
+                || overMax
+              }
             >
               {isSubmitting ? 'Recording...' : 'Record Settlement'}
             </Button>
@@ -332,6 +412,15 @@ export function SettlePage() {
   const owedTo = iOwe ? partner!.display_name : 'you'
   const payerMember = iOwe ? members.find((m) => m.user_id === user?.id) : partner
   const payeeMember = iOwe ? partner : members.find((m) => m.user_id === user?.id)
+  const myId = user?.id ?? ''
+  const maxAmount = maxAmountFor(iOwe ? myId : partner!.user_id, iOwe ? partner!.user_id : myId)
+  const overMax = parsedAmount.ok && parsedAmount.value > maxAmount + 1e-9
+  const amountError =
+    amount.trim() !== '' && !parsedAmount.ok
+      ? parsedAmount.error
+      : overMax
+        ? `The most that can be recorded is ${formatCurrency(maxAmount)}`
+        : null
 
   return (
     <>
@@ -369,8 +458,16 @@ export function SettlePage() {
       </FloatCard>
 
       <PageContent>
+        {balance && (balance.excluded_receipts?.length ?? 0) > 0 && (
+          <ExcludedReceiptsBanner balance={balance} />
+        )}
         <Card className="space-y-4">
-          <Field label="Settlement amount" htmlFor="settle-amount-2u">
+          <Field
+            label="Settlement amount"
+            htmlFor="settle-amount-2u"
+            hint={`Most that can be recorded: ${formatCurrency(maxAmount)}`}
+            error={amountError ?? undefined}
+          >
             <Input
               id="settle-amount-2u"
               value={amount}
@@ -402,12 +499,44 @@ export function SettlePage() {
             size="lg"
             className="w-full"
             onClick={onSubmit}
-            disabled={isSubmitting || Number(amount) <= 0}
+            disabled={isSubmitting || !amountValid || amountValue <= 0 || overMax}
           >
             {isSubmitting ? 'Recording...' : 'Record Settlement'}
           </Button>
         </Card>
       </PageContent>
     </>
+  )
+}
+
+function hasFormerCounterparties(balance: GroupBalanceResponse | null): boolean {
+  if (!balance) return false
+  return balance.balances.some((b) => b.is_former_member)
+}
+
+function ExcludedReceiptsBanner({ balance }: { balance: GroupBalanceResponse }) {
+  const excluded = balance.excluded_receipts ?? []
+  return (
+    <div className="rounded-3xl border-[1.5px] border-orange-200 bg-orange-50/60 p-4">
+      <p className="text-xs font-bold uppercase tracking-wider text-orange-700">
+        Receipts not counted (foreign currency)
+      </p>
+      <ul className="mt-2 space-y-1">
+        {excluded.map((receipt) => (
+          <li key={receipt.id} className="flex justify-between text-sm text-orange-700">
+            <span className="min-w-0 truncate">
+              {receipt.nickname ?? receipt.merchant_name ?? 'Receipt'}
+            </span>
+            <span className="shrink-0 font-semibold tabular-nums">
+              {(receipt.currency ?? '')} {(receipt.total_amount ?? '')}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <p className="mt-2 text-xs text-orange-700/80">
+        SplitEasy balances use ZAR. Convert these receipts to rand and change their currency to
+        ZAR to include them.
+      </p>
+    </div>
   )
 }

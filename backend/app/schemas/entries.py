@@ -4,15 +4,19 @@ from decimal import Decimal
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.schemas.money import Money, Percent, Weight
+
 
 class ManualSplit(BaseModel):
     user_id: uuid.UUID
-    percentage: Decimal | None = None
+    percentage: Percent | None = None
+    amount: Money | None = None
+    weight: Weight | None = None
 
 
 class ManualEntryCreateRequest(BaseModel):
     description: str = Field(min_length=1, max_length=200)
-    total_amount: Decimal
+    total_amount: Money
     split_type: str
     paid_by: uuid.UUID
     splits: list[ManualSplit]
@@ -20,7 +24,7 @@ class ManualEntryCreateRequest(BaseModel):
 
 class ManualEntryUpdateRequest(BaseModel):
     description: str | None = Field(default=None, min_length=1, max_length=200)
-    total_amount: Decimal | None = None
+    total_amount: Money | None = None
     split_type: str | None = None
     paid_by: uuid.UUID | None = None
     splits: list[ManualSplit] | None = None
@@ -58,6 +62,7 @@ class ManualEntrySplitOut(BaseModel):
     user_id: uuid.UUID
     amount: Decimal
     percentage: Decimal | None = None
+    weight: Decimal | None = None
     is_paid: bool | None = None
     paid_at: datetime | None = None
 
@@ -66,13 +71,20 @@ class ManualEntryDetailOut(ManualEntryOut):
     splits: list[ManualEntrySplitOut]
     can_mark_paid: bool = False
     my_share_amount: Decimal | None = None
+    mark_paid_amount: Decimal | None = None
 
 
 class SettlementCreateRequest(BaseModel):
     paid_by: uuid.UUID
     paid_to: uuid.UUID
-    amount: Decimal
+    amount: Money
     notes: str | None = Field(default=None, max_length=200)
+
+
+class MarkPaidRequest(BaseModel):
+    """Optional body for mark-as-paid endpoints, confirming the expected amount."""
+
+    expected_amount: Money | None = None
 
 
 class SettlementOut(BaseModel):

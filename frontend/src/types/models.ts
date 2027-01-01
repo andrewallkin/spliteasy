@@ -40,6 +40,16 @@ export type GroupInvitation = {
 export type BalanceItem = {
   user_id: string
   net_amount: string
+  display_name?: string | null
+  is_former_member?: boolean
+}
+
+export type ExcludedReceipt = {
+  id: string
+  nickname?: string | null
+  merchant_name?: string | null
+  currency?: string | null
+  total_amount?: string | null
 }
 
 export type GroupBalanceResponse = {
@@ -47,6 +57,7 @@ export type GroupBalanceResponse = {
   balances: BalanceItem[]
   is_settled: boolean
   total_owed: string
+  excluded_receipts?: ExcludedReceipt[]
 }
 
 export type Receipt = {
@@ -64,6 +75,12 @@ export type Receipt = {
   image_urls?: string[]
 }
 
+export type ReceiptAssignment = {
+  user_id: string
+  share_type: string
+  share_amount: string
+}
+
 export type OCRLineItem = {
   id: string
   description: string
@@ -76,6 +93,7 @@ export type OCRLineItem = {
   uncertain: boolean
   confidence: number
   assignee?: string | null
+  assignments?: ReceiptAssignment[]
 }
 
 export type ManualEntry = {
@@ -92,6 +110,7 @@ export type ManualEntrySplit = {
   user_id: string
   amount: string
   percentage?: string | null
+  weight?: string | null
   is_paid?: boolean | null
   paid_at?: string | null
 }
@@ -100,6 +119,7 @@ export type ManualEntryDetail = ManualEntry & {
   splits: ManualEntrySplit[]
   can_mark_paid?: boolean
   my_share_amount?: string | null
+  mark_paid_amount?: string | null
 }
 
 export type ReceiptShareLine = {
@@ -122,6 +142,7 @@ export type ReceiptShareOut = {
   splits: ReceiptShareLine[]
   can_mark_paid?: boolean
   my_share_amount?: string | null
+  mark_paid_amount?: string | null
 }
 
 export type Settlement = {
@@ -142,6 +163,13 @@ export type GroupHistoryEntrySplitLine = {
   paid_at?: string | null
 }
 
+/** Extra per-item assignments for receipt line items */
+export type ReceiptItemAssignment = {
+  user_id: string
+  share_type: 'full' | 'equal'
+  share_amount: string
+}
+
 /** `data` payload for `GroupHistoryItem` when `type === 'entry'` */
 export type GroupHistoryEntryData = {
   description?: string | null
@@ -152,6 +180,7 @@ export type GroupHistoryEntryData = {
   splits?: GroupHistoryEntrySplitLine[]
   can_mark_paid?: boolean
   my_share_amount?: string | null
+  mark_paid_amount?: string | null
 }
 
 /** `data` payload for `GroupHistoryItem` when `type === 'receipt'` */
@@ -171,6 +200,7 @@ export type GroupHistoryReceiptData = {
   splits?: GroupHistoryEntrySplitLine[]
   can_mark_paid?: boolean
   my_share_amount?: string | null
+  mark_paid_amount?: string | null
 }
 
 export type SuggestedSettlement = {

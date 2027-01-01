@@ -174,32 +174,22 @@ function GlobalHistoryPage() {
         descriptionDraft={entryModal.descriptionDraft}
         amountDraft={entryModal.amountDraft}
         splitMode={entryModal.splitModeDraft}
+        splitState={entryModal.splitStateDraft}
         paidBy={entryModal.paidByDraft}
-        fullSplitUserId={entryModal.fullSplitUserIdDraft}
-        firstUserPercentage={entryModal.firstUserPercentageDraft}
+        moneyError={entryModal.moneyError}
         onClose={entryModal.closeEntryModal}
         onDescriptionChange={entryModal.setDescriptionDraft}
         onAmountChange={entryModal.setAmountDraft}
-        onSplitModeChange={(value) => {
-          entryModal.setSplitModeDraft(value)
-          if (value === 'full' && entryModal.entryMembers.length > 0) {
-            const fallback = entryModal.entryMembers.find((member) => member.user_id !== entryModal.paidByDraft)?.user_id ?? ''
-            entryModal.setFullSplitUserIdDraft(fallback)
-          }
-        }}
-        onPaidByChange={(value) => {
-          entryModal.setPaidByDraft(value)
-          if (entryModal.splitModeDraft === 'full') {
-            const fallback = entryModal.entryMembers.find((member) => member.user_id !== value)?.user_id ?? ''
-            entryModal.setFullSplitUserIdDraft(fallback)
-          }
-        }}
-        onFullSplitUserIdChange={entryModal.setFullSplitUserIdDraft}
-        onFirstUserPercentageChange={(value) => entryModal.setFirstUserPercentageDraft(Math.max(1, Math.min(99, value)))}
+        onAmountBlur={entryModal.onAmountBlur}
+        onSplitModeChange={entryModal.setSplitModeDraft}
+        onSplitStateChange={entryModal.setSplitStateDraft}
+        onPaidByChange={entryModal.setPaidByDraft}
         onSave={entryModal.onSaveEntry}
         onDelete={entryModal.onDeleteSelectedEntry}
         canMarkPaid={entryModal.canMarkPaid}
         canUndoMarkPaid={entryModal.canUndoMarkPaid}
+        markPaidAmount={entryModal.markPaidAmount}
+        myShareAmount={entryModal.myShareAmount}
         isMarkPaidLoading={entryModal.isMarkPaidLoading}
         onMarkPaid={entryModal.onMarkEntryPaid}
         onUnmarkPaid={entryModal.onUnmarkEntryPaid}
@@ -222,6 +212,8 @@ function GlobalHistoryPage() {
         receiptSplits={receiptModal.receiptSplits}
         canMarkPaid={receiptModal.canMarkPaid}
         canUndoMarkPaid={receiptModal.canUndoMarkPaid}
+        markPaidAmount={receiptModal.markPaidAmount}
+        myShareAmount={receiptModal.myShareAmount}
         hasPaidSplits={receiptModal.hasPaidSplits}
         isMarkPaidLoading={receiptModal.isMarkPaidLoading}
         onMarkPaid={receiptModal.onMarkReceiptPaid}
@@ -230,9 +222,11 @@ function GlobalHistoryPage() {
         onNicknameChange={receiptModal.setNickname}
         onMerchantNameChange={receiptModal.setMerchantName}
         onTotalAmountChange={receiptModal.setTotalAmount}
+        onTotalAmountBlur={receiptModal.onTotalAmountBlur}
         onCurrencyChange={receiptModal.setCurrency}
         onPaidByChange={receiptModal.setPaidBy}
         onItemChange={receiptModal.onItemChange}
+        onItemAssignChange={receiptModal.onItemAssignChange}
         onItemDelete={receiptModal.onItemDelete}
         onItemAdd={receiptModal.onItemAdd}
         onSave={receiptModal.onSave}
