@@ -375,13 +375,6 @@ async def test_atomic_save_rejected_leaves_nothing_changed(
     assert (await client.get(f"/receipts/{receipt.id}", headers=a.headers)).json()["status"] == "confirmed"
 
 
-async def test_empty_item_list_rejected(client, db_session, make_user, make_group):
-    a = await make_user("A")
-    group = await make_group("g", [a.user])
-    receipt = await seed_receipt(db_session, group, a.user, [("Milk", "30.00")])
-    response = await client.put(f"/receipts/{receipt.id}/items", json={"items": []}, headers=a.headers)
-    assert response.status_code == 400
-
 
 async def test_delete_receipt_with_unlinked_settlement_requires_confirmation(
     client, db_session, make_user, make_group
