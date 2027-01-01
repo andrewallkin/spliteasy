@@ -637,7 +637,8 @@ export function useReceiptDetailModal(
     }
     const isAssignedAtLoad = initialStatus === 'assigned'
     // A confirmed (not-yet-assigned) receipt must always be saved through the
-    // atomic assignment endpoint, even when nothing else changed.
+    // atomic assignment endpoint, even when nothing else changed — unless it is
+    // still in a foreign currency after the save, which cannot be assigned.
     const hasStructure = !isAssignedAtLoad || structuralChange(
       items,
       initialItems,
@@ -646,10 +647,12 @@ export function useReceiptDetailModal(
       currency,
       initialCurrency,
     )
+    const stillForeign = !isZarCurrencyText(currency)
+    const needsAssignmentPut = hasStructure && !stillForeign
     // Converting a foreign receipt to rand must be confirmed before it counts
     // its amounts as rand.
     const convertsToZar =
-      !isZarCurrencyText(initialCurrency) && isZarCurrencyText(currency)
+      !isZarCurrencyText(initialCurrency) && isZarCurrencyText(currency) && initialCurrency.trim() !== ''
     if (convertsToZar) {
       setIsSaving(false)
       const confirmed = await requestConfirm({
@@ -659,51 +662,55 @@ export function useReceiptDetailModal(
         confirmLabel: 'Converted to rand',
       })
       if (!confirmed) return
-      setIsSaving(true)
     }
     const patchOptions = convertsToZar ? { confirmCurrencyConversion: true } : undefined
+    const receiptPayload = {
+      nickname: nickname || null,
+      merchant_name: merchantName || null,
+      total_amount:
+        hasPaidSplits || totalAmount.trim() === '' ? undefined : parsedTotal.ok ? parsedTotal.text : undefined,
+      currency: currency || null,
+    }
+    const buildItemsPayload = () => ({
+      paid_by: paidBy,
+      items: items.map((item) => {
+        const assignees = assigneesFromState(item.assignState, memberIds)
+        return {
+          description: item.description || 'Item',
+          amount: (parseFloat(item.final_line_total) || 0).toFixed(2),
+          quantity: parseInt(item.quantity) || 1,
+          price_per_unit: item.price_per_unit || null,
+          line_subtotal: item.line_subtotal || null,
+          line_discount: item.line_discount || '0.00',
+          final_line_total: item.final_line_total || null,
+          shares: sharesFromAssignees(assignees),
+        }
+      }),
+    })
     setIsSaving(true)
     try {
-      if (hasPaidSplits || !hasStructure) {
-        // Metadata-only edit: never touch items or assignments.
-        await patchReceipt(
-          receiptId,
-          {
-            nickname: nickname || null,
-            merchant_name: merchantName || null,
-            total_amount:
-              hasPaidSplits || totalAmount.trim() === '' ? undefined : parsedTotal.ok ? parsedTotal.text : undefined,
-            currency: currency || null,
-          },
-          patchOptions,
-        )
+      if (hasPaidSplits || !needsAssignmentPut) {
+        // Metadata-only edit (or a conversion-only save of a receipt that stays
+        // unassigned): never touch items or assignments.
+        await patchReceipt(receiptId, receiptPayload, patchOptions)
+      } else if (convertsToZar) {
+        // Convert first so the atomic save passes the ZAR check.
+        await patchReceipt(receiptId, receiptPayload, patchOptions)
+        try {
+          await updateReceiptItems(receiptId, buildItemsPayload())
+        } catch (saveError) {
+          const detail = getBalanceChangeDetail(saveError)
+          if (!detail) throw saveError
+          setIsSaving(false)
+          await confirmAndRetryAssignment(buildItemsPayload(), detail)
+          return
+        }
       } else {
         // Atomic save: items and assignments in one request, receipt stays assigned.
-        const itemsPayload = {
-          paid_by: paidBy,
-          items: items.map((item) => {
-            const assignees = assigneesFromState(item.assignState, memberIds)
-            return {
-              description: item.description || 'Item',
-              amount: (parseFloat(item.final_line_total) || 0).toFixed(2),
-              quantity: parseInt(item.quantity) || 1,
-              price_per_unit: item.price_per_unit || null,
-              line_subtotal: item.line_subtotal || null,
-              line_discount: item.line_discount || '0.00',
-              final_line_total: item.final_line_total || null,
-              shares: sharesFromAssignees(assignees),
-            }
-          }),
-        }
-        const receiptPayload = {
-          nickname: nickname || null,
-          merchant_name: merchantName || null,
-          total_amount: totalAmount.trim() === '' ? null : parsedTotal.ok ? parsedTotal.text : null,
-          currency: currency || null,
-        }
+        const itemsPayload = buildItemsPayload()
         try {
           await updateReceiptItems(receiptId, itemsPayload)
-          await patchReceipt(receiptId, receiptPayload, patchOptions)
+          await patchReceipt(receiptId, receiptPayload)
         } catch (saveError) {
           const detail = getBalanceChangeDetail(saveError)
           if (!detail) throw saveError
@@ -712,6 +719,32 @@ export function useReceiptDetailModal(
           return
         }
       }
+      addToast('success', 'Receipt updated')
+      await loadHistory()
+      closeReceiptModal(true)
+    } catch (error) {
+      addToast('error', getErrorMessage(error, 'Unable to save receipt'))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  async function confirmAndRetryAssignment(
+    itemsPayload: unknown,
+    detail: BalanceChangeDetail,
+  ) {
+    const lines = detail.changes
+      .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
+      .join('\n')
+    const confirmed = await requestConfirm({
+      title: 'This changes balances',
+      message: `${detail.message}\n\n${lines}`,
+      confirmLabel: 'Save anyway',
+    })
+    if (!confirmed) return
+    setIsSaving(true)
+    try {
+      await updateReceiptItems(receiptId, itemsPayload, true)
       addToast('success', 'Receipt updated')
       await loadHistory()
       closeReceiptModal(true)

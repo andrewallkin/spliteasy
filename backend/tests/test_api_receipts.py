@@ -270,6 +270,50 @@ async def test_converting_foreign_receipt_to_zar_requires_confirmation(
     assert second.status_code == 200
 
 
+async def test_convert_to_zar_then_assign_from_edit_flow(
+    client, db_session, make_user, make_group
+):
+    """The edit-sheet conversion flow: PATCH currency (confirmed) first, then
+    the atomic item+assignment save passes the ZAR check and assigns."""
+    a, b = await make_user("A"), await make_user("B")
+    group = await make_group("g", [a.user, b.user])
+    receipt = await seed_receipt(
+        db_session, group, a.user, [("Snacks", "70.00")], status="confirmed", currency="USD"
+    )
+
+    converted = await client.patch(
+        f"/receipts/{receipt.id}",
+        json={"currency": "ZAR", "total_amount": "70.00"},
+        params={"confirm_currency_conversion": True},
+        headers=a.headers,
+    )
+    assert converted.status_code == 200, converted.text
+
+
+    assigned = await client.put(
+        f"/receipts/{receipt.id}/items",
+        json={
+            "paid_by": a.id,
+            "items": [
+                {
+                    "description": "Snacks",
+                    "amount": "70.00",
+                    "shares": [{"user_id": b.id, "share_type": "full"}],
+                }
+            ],
+        },
+        headers=a.headers,
+    )
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["status"] == "assigned"
+
+    balances = (await client.get(f"/groups/{group.id}/balances", headers=a.headers)).json()
+    by_user = {item["user_id"]: item["net_amount"] for item in balances["balances"]}
+    assert by_user[a.id] == "70.00"
+    assert by_user[b.id] == "-70.00"
+    assert balances["excluded_receipts"] == []
+
+
 async def test_plain_item_replacement_resets_assigned_receipt(
     client, db_session, make_user, make_group
 ):
