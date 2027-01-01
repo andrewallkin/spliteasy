@@ -24,10 +24,17 @@ class ReceiptUpdateItemsRequest(BaseModel):
     Either no item carries ``shares`` (plain replacement) or every item carries
     ``shares`` and ``paid_by`` is set (atomic save: items plus assignments are
     written in one transaction and the receipt stays assigned).
+
+    The atomic save may also carry ``currency`` with
+    ``confirm_currency_conversion`` so converting a foreign receipt to rand and
+    assigning it happens in one transaction — no state exists where the stored
+    foreign amounts count as rand.
     """
 
     items: list[ReceiptLineItemIn]
     paid_by: uuid.UUID | None = None
+    currency: str | None = None
+    confirm_currency_conversion: bool = False
 
 
 class ShareAssignment(BaseModel):

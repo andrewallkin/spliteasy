@@ -577,36 +577,71 @@ export function useReceiptDetailModal(
     }
   }
 
-  function structuralChange(
+  type StructuralDiff = {
+    changed: boolean
+    itemsEdited: boolean
+    payerOrAssigneesChanged: boolean
+    currencyChanged: boolean
+  }
+
+  function structuralDiff(
     drafts: ReceiptItemDraft[],
     originals: ReceiptItemDraft[],
     newPaidBy: string,
     originalPaidBy: string,
     newCurrency: string,
     originalCurrency: string,
-  ): boolean {
-    if (drafts.length !== originals.length) return true
-    const originalByKey = new Map(originals.map((item) => [item.key, item]))
+  ): StructuralDiff {
+    const result: StructuralDiff = {
+      changed: false,
+      itemsEdited: false,
+      payerOrAssigneesChanged: false,
+      currencyChanged: false,
+    }
     const memberIds = members.map((member) => member.user_id)
+    if (drafts.length !== originals.length) {
+      result.changed = true
+      result.itemsEdited = true
+    }
+    const originalByKey = new Map(originals.map((item) => [item.key, item]))
     for (const draft of drafts) {
       const original = originalByKey.get(draft.key)
-      if (!original) return true
-      if (draft.description !== original.description) return true
-      if (draft.final_line_total !== original.final_line_total) return true
-      if (draft.quantity !== original.quantity) return true
-      if (draft.price_per_unit !== original.price_per_unit) return true
-      if (draft.line_subtotal !== original.line_subtotal) return true
-      if (draft.line_discount !== original.line_discount) return true
+      if (!original) {
+        result.changed = true
+        result.itemsEdited = true
+        continue
+      }
+      const itemFieldsChanged =
+        draft.description !== original.description ||
+        draft.final_line_total !== original.final_line_total ||
+        draft.quantity !== original.quantity ||
+        draft.price_per_unit !== original.price_per_unit ||
+        draft.line_subtotal !== original.line_subtotal ||
+        draft.line_discount !== original.line_discount
       const draftAll = isAssignStateAll(draft.assignState, memberIds)
       const originalAll = isAssignStateAll(original.assignState, memberIds)
-      if (draftAll !== originalAll) return true
       const draftAssignees = assigneesFromState(draft.assignState, memberIds)
       const originalAssignees = assigneesFromState(original.assignState, memberIds)
-      if (draftAssignees.join('|') !== originalAssignees.join('|')) return true
+      const assigneesChanged =
+        draftAll !== originalAll || draftAssignees.join('|') !== originalAssignees.join('|')
+      if (itemFieldsChanged) {
+        result.changed = true
+        result.itemsEdited = true
+      }
+      if (assigneesChanged) {
+        result.changed = true
+        result.payerOrAssigneesChanged = true
+      }
     }
-    if (newPaidBy !== originalPaidBy) return true
-    if (newCurrency !== originalCurrency) return true
-    return false
+    if (newPaidBy !== originalPaidBy) {
+      result.changed = true
+      result.payerOrAssigneesChanged = true
+    }
+    if (newCurrency !== originalCurrency) {
+      result.changed = true
+      result.currencyChanged = true
+    }
+    return result
   }
 
   async function onSave() {
@@ -636,10 +671,7 @@ export function useReceiptDetailModal(
       return
     }
     const isAssignedAtLoad = initialStatus === 'assigned'
-    // A confirmed (not-yet-assigned) receipt must always be saved through the
-    // atomic assignment endpoint, even when nothing else changed — unless it is
-    // still in a foreign currency after the save, which cannot be assigned.
-    const hasStructure = !isAssignedAtLoad || structuralChange(
+    const diff = structuralDiff(
       items,
       initialItems,
       paidBy,
@@ -648,7 +680,10 @@ export function useReceiptDetailModal(
       initialCurrency,
     )
     const stillForeign = !isZarCurrencyText(currency)
-    const needsAssignmentPut = hasStructure && !stillForeign
+    // A confirmed (not-yet-assigned) receipt must always be saved through the
+    // atomic assignment endpoint, even when nothing else changed — unless it is
+    // still in a foreign currency, which cannot be assigned.
+    const hasStructure = !isAssignedAtLoad || diff.changed
     // Converting a foreign receipt to rand must be confirmed before it counts
     // its amounts as rand.
     const convertsToZar =
@@ -664,15 +699,11 @@ export function useReceiptDetailModal(
       if (!confirmed) return
     }
     const patchOptions = convertsToZar ? { confirmCurrencyConversion: true } : undefined
-    const receiptPayload = {
-      nickname: nickname || null,
-      merchant_name: merchantName || null,
-      total_amount:
-        hasPaidSplits || totalAmount.trim() === '' ? undefined : parsedTotal.ok ? parsedTotal.text : undefined,
-      currency: currency || null,
-    }
-    const buildItemsPayload = () => ({
-      paid_by: paidBy,
+    const buildItemsPayload = (withAssignments: boolean) => ({
+      ...(withAssignments ? { paid_by: paidBy } : {}),
+      ...(convertsToZar && withAssignments
+        ? { currency, confirm_currency_conversion: true }
+        : {}),
       items: items.map((item) => {
         const assignees = assigneesFromState(item.assignState, memberIds)
         return {
@@ -683,41 +714,87 @@ export function useReceiptDetailModal(
           line_subtotal: item.line_subtotal || null,
           line_discount: item.line_discount || '0.00',
           final_line_total: item.final_line_total || null,
-          shares: sharesFromAssignees(assignees),
+          ...(withAssignments ? { shares: sharesFromAssignees(assignees) } : {}),
         }
       }),
     })
+    const buildReceiptPayload = (includeCurrency: boolean) => ({
+      nickname: nickname || null,
+      merchant_name: merchantName || null,
+      total_amount:
+        hasPaidSplits || totalAmount.trim() === '' ? undefined : parsedTotal.ok ? parsedTotal.text : undefined,
+      ...(includeCurrency ? { currency: currency || null } : {}),
+    })
     setIsSaving(true)
     try {
-      if (hasPaidSplits || !needsAssignmentPut) {
-        // Metadata-only edit (or a conversion-only save of a receipt that stays
-        // unassigned): never touch items or assignments.
-        await patchReceipt(receiptId, receiptPayload, patchOptions)
+      if (hasPaidSplits) {
+        // Paid splits lock the items; metadata-only edits are still allowed.
+        await patchReceipt(receiptId, buildReceiptPayload(true), patchOptions)
       } else if (convertsToZar) {
-        // Convert first so the atomic save passes the ZAR check.
-        await patchReceipt(receiptId, receiptPayload, patchOptions)
+        if (diff.changed || isAssignedAtLoad) {
+          // One atomic request converts the currency and saves the items and
+          // assignments together, so no state exists where the stored foreign
+          // amounts count as rand.
+          try {
+            await updateReceiptItems(receiptId, buildItemsPayload(true))
+          } catch (saveError) {
+            const detail = getBalanceChangeDetail(saveError)
+            if (!detail) throw saveError
+            setIsSaving(false)
+            await confirmAndRetryAssignment(buildItemsPayload(true), detail)
+            return
+          }
+          await patchReceipt(receiptId, buildReceiptPayload(false))
+        } else {
+          // Conversion-only save of an unassigned receipt: it stays awaiting
+          // assignment.
+          await patchReceipt(receiptId, buildReceiptPayload(true), patchOptions)
+        }
+      } else if (stillForeign) {
+        if (diff.payerOrAssigneesChanged && !diff.itemsEdited) {
+          setIsSaving(false)
+          addToast(
+            'error',
+            'Assignments and the payer can only be saved once this receipt is in ZAR. Convert the amounts to rand and set the currency to ZAR first.',
+          )
+          return
+        }
+        if (diff.itemsEdited) {
+          // Item edits are saved without assignments; a foreign receipt cannot
+          // hold assignments.
+          try {
+            await updateReceiptItems(receiptId, buildItemsPayload(false))
+          } catch (saveError) {
+            const detail = getBalanceChangeDetail(saveError)
+            if (!detail) throw saveError
+            setIsSaving(false)
+            await confirmAndRetryAssignment(buildItemsPayload(false), detail)
+            return
+          }
+        }
+        await patchReceipt(receiptId, buildReceiptPayload(true))
+        if (diff.payerOrAssigneesChanged) {
+          addToast(
+            'info',
+            'Item changes saved. Assignments and the payer were not changed — convert the receipt to ZAR first.',
+          )
+        }
+      } else if (hasStructure) {
+        // Atomic save: items and assignments in one request, receipt stays assigned.
+        const itemsPayload = buildItemsPayload(true)
         try {
-          await updateReceiptItems(receiptId, buildItemsPayload())
+          await updateReceiptItems(receiptId, itemsPayload)
+          await patchReceipt(receiptId, buildReceiptPayload(true))
         } catch (saveError) {
           const detail = getBalanceChangeDetail(saveError)
           if (!detail) throw saveError
           setIsSaving(false)
-          await confirmAndRetryAssignment(buildItemsPayload(), detail)
+          await confirmAndSaveStructure(itemsPayload, buildReceiptPayload(true), detail)
           return
         }
       } else {
-        // Atomic save: items and assignments in one request, receipt stays assigned.
-        const itemsPayload = buildItemsPayload()
-        try {
-          await updateReceiptItems(receiptId, itemsPayload)
-          await patchReceipt(receiptId, receiptPayload)
-        } catch (saveError) {
-          const detail = getBalanceChangeDetail(saveError)
-          if (!detail) throw saveError
-          setIsSaving(false)
-          await confirmAndSaveStructure(itemsPayload, receiptPayload, detail)
-          return
-        }
+        // Metadata-only edit: never touch items or assignments.
+        await patchReceipt(receiptId, buildReceiptPayload(true))
       }
       addToast('success', 'Receipt updated')
       await loadHistory()

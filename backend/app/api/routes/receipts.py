@@ -443,12 +443,48 @@ async def update_receipt_items(
             status_code=400,
             detail="paid_by can only be provided together with shares on every item",
         )
+    if not atomic and payload.currency is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="currency can only be converted together with assignments (shares on every item)",
+        )
     for item in payload.items:
         if _effective_amount(item) <= 0:
             raise HTTPException(
                 status_code=400,
                 detail=f"Item '{item.description}' must have a positive amount",
             )
+
+    # An atomic save may convert the currency in the same transaction so no
+    # state exists where stored foreign amounts count as rand.
+    pending_currency: str | None = None
+    if atomic and payload.currency is not None:
+        stripped = payload.currency.strip()
+        if stripped:
+            try:
+                new_currency = normalize_currency_strict(stripped)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            new_currency = None
+        if new_currency != receipt.currency:
+            if (
+                not is_zar_code(receipt.currency)
+                and is_zar_code(new_currency)
+                and not payload.confirm_currency_conversion
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "currency_conversion_required",
+                        "message": (
+                            "Changing this receipt to ZAR counts its amounts as rand. "
+                            "Confirm that you have converted the total and line items "
+                            "to rand first."
+                        ),
+                    },
+                )
+            pending_currency = new_currency
 
     await lock_group(db, receipt.group_id)
     before = await compute_group_balances(db, receipt.group_id)
@@ -463,6 +499,10 @@ async def update_receipt_items(
 
     planned: list[list[tuple[uuid.UUID, str, Decimal]]] = []
     if atomic:
+        if pending_currency is not None:
+            # Apply the conversion before validation so the ZAR check sees the
+            # currency this transaction is saving.
+            receipt.currency = pending_currency
         validate_receipt_assignable(receipt.currency)
         validate_payer(payload.paid_by, member_ids)
         for item in payload.items:

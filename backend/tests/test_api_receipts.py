@@ -273,27 +273,45 @@ async def test_converting_foreign_receipt_to_zar_requires_confirmation(
 async def test_convert_to_zar_then_assign_from_edit_flow(
     client, db_session, make_user, make_group
 ):
-    """The edit-sheet conversion flow: PATCH currency (confirmed) first, then
-    the atomic item+assignment save passes the ZAR check and assigns."""
+    """The edit-sheet conversion flow: one atomic PUT converts the currency and
+    saves the items and assignments together, so no state exists where the
+    stored foreign amounts count as rand."""
     a, b = await make_user("A"), await make_user("B")
     group = await make_group("g", [a.user, b.user])
     receipt = await seed_receipt(
         db_session, group, a.user, [("Snacks", "70.00")], status="confirmed", currency="USD"
     )
 
-    converted = await client.patch(
-        f"/receipts/{receipt.id}",
-        json={"currency": "ZAR", "total_amount": "70.00"},
-        params={"confirm_currency_conversion": True},
+    # Without the confirmation flag the atomic save is rejected with the
+    # structured 409 and nothing changes.
+    unconfirmed = await client.put(
+        f"/receipts/{receipt.id}/items",
+        json={
+            "paid_by": a.id,
+            "currency": "ZAR",
+            "items": [
+                {
+                    "description": "Snacks",
+                    "amount": "70.00",
+                    "shares": [{"user_id": b.id, "share_type": "full"}],
+                }
+            ],
+        },
         headers=a.headers,
     )
-    assert converted.status_code == 200, converted.text
+    assert unconfirmed.status_code == 409, unconfirmed.text
+    assert unconfirmed.json()["detail"]["code"] == "currency_conversion_required"
+    stored = (await client.get(f"/receipts/{receipt.id}", headers=a.headers)).json()
+    assert stored["currency"] == "USD"
+    assert stored["status"] == "confirmed"
 
-
+    # With the flag, one request converts and assigns.
     assigned = await client.put(
         f"/receipts/{receipt.id}/items",
         json={
             "paid_by": a.id,
+            "currency": "ZAR",
+            "confirm_currency_conversion": True,
             "items": [
                 {
                     "description": "Snacks",
@@ -306,12 +324,56 @@ async def test_convert_to_zar_then_assign_from_edit_flow(
     )
     assert assigned.status_code == 200, assigned.text
     assert assigned.json()["status"] == "assigned"
+    assert assigned.json()["currency"] == "ZAR"
 
     balances = (await client.get(f"/groups/{group.id}/balances", headers=a.headers)).json()
     by_user = {item["user_id"]: item["net_amount"] for item in balances["balances"]}
     assert by_user[a.id] == "70.00"
     assert by_user[b.id] == "-70.00"
     assert balances["excluded_receipts"] == []
+
+
+async def test_still_foreign_receipt_items_saved_without_assignments(
+    client, db_session, make_user, make_group
+):
+    """Item edits on a receipt that stays foreign are saved (without
+    assignments); the receipt never contributes to balances."""
+    a, b = await make_user("A"), await make_user("B")
+    group = await make_group("g", [a.user, b.user])
+    receipt = await seed_receipt(
+        db_session, group, a.user, [("Snacks", "70.00")], status="confirmed", currency="USD"
+    )
+
+    response = await client.put(
+        f"/receipts/{receipt.id}/items",
+        json={"items": [{"description": "Snacks (converted)", "amount": "35.00"}]},
+        headers=a.headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "confirmed"
+    assert response.json()["currency"] == "USD"
+
+    # The sheet follows up with the metadata PATCH (total converted to rand
+    # would happen at conversion time; here the receipt stays USD).
+    patched = await client.patch(
+        f"/receipts/{receipt.id}", json={"total_amount": "35.00"}, headers=a.headers
+    )
+    assert patched.status_code == 200
+
+    items = await get_items(db_session, receipt)
+    assert [item.amount for item in items] == [Decimal("35.00")]
+
+    balances = (await client.get(f"/groups/{group.id}/balances", headers=a.headers)).json()
+    assert all(item["net_amount"] == "0.00" for item in balances["balances"])
+    assert balances["excluded_receipts"] == [
+        {
+            "id": str(receipt.id),
+            "nickname": "Test receipt",
+            "merchant_name": None,
+            "currency": "USD",
+            "total_amount": "35.00",
+        }
+    ]
 
 
 async def test_plain_item_replacement_resets_assigned_receipt(

@@ -828,10 +828,7 @@ async def get_balances(
 
     excluded = (
         await db.scalars(
-            select(Receipt).where(
-                Receipt.group_id == group_id,
-                Receipt.status == "assigned",
-            )
+            select(Receipt).where(Receipt.group_id == group_id)
         )
     ).all()
     excluded_receipts = [
