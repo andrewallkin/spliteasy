@@ -51,8 +51,15 @@ class Settings(BaseSettings):
         default="", validation_alias=AliasChoices("AUTHORIZED_USERS", "AUTHORIZED_EMAILS")
     )
 
+    # Full async database URL override (used by tests; empty in normal deployments).
+    database_url_override: str = Field(
+        default="", validation_alias=AliasChoices("DATABASE_URL", "SPLITEASY_DATABASE_URL")
+    )
+
     @property
     def database_url(self) -> str:
+        if self.database_url_override:
+            return self.database_url_override
         user = quote_plus(self.postgres_user)
         password = quote_plus(self.postgres_password)
         return (

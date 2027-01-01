@@ -59,6 +59,7 @@ export function GroupDetailPage() {
   const [balance, setBalance] = useState<GroupBalanceResponse | null>(null)
   const [members, setMembers] = useState<GroupMember[]>([])
   const [pendingReceipts, setPendingReceipts] = useState<Receipt[]>([])
+  const [confirmedReceipts, setConfirmedReceipts] = useState<Receipt[]>([])
   const [invitations, setInvitations] = useState<GroupInvitation[]>([])
   const [inviteEmail, setInviteEmail] = useState('')
   const [isLoading, setIsLoading] = useState(true)
@@ -81,11 +82,12 @@ export function GroupDetailPage() {
   useEffect(() => {
     async function load() {
       try {
-        const [groupData, balanceData, membersData, receiptsData, invData] = await Promise.all([
+        const [groupData, balanceData, membersData, receiptsData, confirmedData, invData] = await Promise.all([
           getGroup(id),
           getBalances(id),
           getGroupMembers(id),
           listReceipts(id, 'pending_review'),
+          listReceipts(id, 'confirmed'),
           getInvitations(id),
         ])
         setGroup(groupData)
@@ -93,6 +95,7 @@ export function GroupDetailPage() {
         setBalance(balanceData)
         setMembers(membersData)
         setPendingReceipts(receiptsData)
+        setConfirmedReceipts(confirmedData)
         setInvitations(invData)
         // Fetch suggested settlements for multi-user groups
         if (membersData.length > 2) {
@@ -359,6 +362,36 @@ export function GroupDetailPage() {
           )}
         </FloatCard>
 
+        {(balance?.excluded_receipts?.length ?? 0) > 0 && (
+          <div className="space-y-2 rounded-3xl border-[1.5px] border-orange-200 bg-orange-50/70 p-4">
+            <div className="flex items-center gap-2">
+              <WarningIcon className="h-4 w-4 shrink-0 text-orange-500" />
+              <p className="text-sm font-semibold text-orange-800">
+                Receipts not counted (foreign currency)
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              {(balance?.excluded_receipts ?? []).map((receipt) => (
+                <div
+                  key={receipt.id}
+                  className="flex items-center justify-between gap-2 rounded-2xl bg-white/80 px-3 py-2.5"
+                >
+                  <p className="min-w-0 truncate text-sm font-medium text-orange-900">
+                    {receipt.nickname ?? receipt.merchant_name ?? 'Unnamed receipt'}
+                  </p>
+                  <p className="shrink-0 text-xs font-semibold tabular-nums text-orange-700">
+                    {receipt.currency} {receipt.total_amount}
+                  </p>
+                </div>
+              ))}
+            </div>
+            <p className="text-xs text-orange-700/80">
+              SplitEasy balances use ZAR. Open each receipt, convert its amounts to rand and set the
+              currency to ZAR to include it.
+            </p>
+          </div>
+        )}
+
         {pendingReceipts.length > 0 && (
           <div className="space-y-3 rounded-3xl border-[1.5px] border-orange-200 bg-orange-50/70 p-4">
             <div className="flex items-center gap-2">
@@ -466,6 +499,10 @@ export function GroupDetailPage() {
         <GroupScopedHistory
           groupId={id}
           variant="embedded"
+          awaitingReceipts={confirmedReceipts}
+          onReceiptsChanged={() => {
+            void listReceipts(id, 'confirmed').then(setConfirmedReceipts).catch(() => {/* best-effort */})
+          }}
           onBalancesChanged={() => {
             void getBalances(id).then((data) => {
               setBalance(data)

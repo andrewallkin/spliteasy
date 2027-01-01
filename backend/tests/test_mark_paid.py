@@ -53,9 +53,35 @@ def test_entry_mark_paid_flags_when_creditor_owes_one_expense() -> None:
         _split(entry.id, payer, "400.00"),
         _split(entry.id, creditor, "400.00"),
     ]
-    can_mark, share = entry_mark_paid_flags(entry, splits, creditor, {})
+    can_mark, share, payable = entry_mark_paid_flags(entry, splits, creditor, {})
     assert can_mark is True
     assert share == Decimal("400.00")
+    assert payable == Decimal("400.00")
+
+
+def test_entry_mark_paid_flags_capped_by_balances() -> None:
+    payer = uuid.uuid4()
+    debtor = uuid.uuid4()
+    entry = _entry(payer)
+    splits = [_split(entry.id, debtor, "400.00")]
+    # The debtor already settled R300 elsewhere; only R100 may be recorded.
+    balances = {payer: Decimal("100.00"), debtor: Decimal("-300.00")}
+    can_mark, share, payable = entry_mark_paid_flags(entry, splits, debtor, {}, balances)
+    assert can_mark is True
+    assert share == Decimal("400.00")
+    assert payable == Decimal("100.00")
+
+
+def test_entry_mark_paid_flags_false_when_nothing_owed() -> None:
+    payer = uuid.uuid4()
+    debtor = uuid.uuid4()
+    entry = _entry(payer)
+    splits = [_split(entry.id, debtor, "400.00")]
+    # Everything already settled: mark-as-paid is rejected, not capped silently.
+    balances = {payer: Decimal("0.00"), debtor: Decimal("0.00")}
+    can_mark, share, payable = entry_mark_paid_flags(entry, splits, debtor, {}, balances)
+    assert can_mark is False
+    assert payable == Decimal("0.00")
 
 
 def test_entry_mark_paid_flags_false_when_already_paid() -> None:
@@ -64,9 +90,10 @@ def test_entry_mark_paid_flags_false_when_already_paid() -> None:
     entry = _entry(payer)
     splits = [_split(entry.id, debtor, "400.00")]
     paid_map = {("entry", entry.id, debtor): datetime.now(timezone.utc)}
-    can_mark, share = entry_mark_paid_flags(entry, splits, debtor, paid_map)
+    can_mark, share, payable = entry_mark_paid_flags(entry, splits, debtor, paid_map)
     assert can_mark is False
     assert share == Decimal("400.00")
+    assert payable == Decimal("400.00")
 
 
 def test_build_entry_split_outs_shows_paid_status() -> None:
@@ -112,12 +139,14 @@ def test_receipt_mark_paid_flags_per_user() -> None:
         user2: Decimal("300.00"),
         user3: Decimal("400.00"),
     }
-    can_mark_u2, share_u2 = receipt_mark_paid_flags(receipt, share_totals, user2, {})
-    can_mark_u3, share_u3 = receipt_mark_paid_flags(receipt, share_totals, user3, {})
+    can_mark_u2, share_u2, payable_u2 = receipt_mark_paid_flags(receipt, share_totals, user2, {})
+    can_mark_u3, share_u3, payable_u3 = receipt_mark_paid_flags(receipt, share_totals, user3, {})
     assert can_mark_u2 is True
     assert share_u2 == Decimal("300.00")
+    assert payable_u2 == Decimal("300.00")
     assert can_mark_u3 is True
     assert share_u3 == Decimal("400.00")
+    assert payable_u3 == Decimal("400.00")
 
 
 def test_receipt_partial_mark_only_affects_one_user_balance() -> None:
@@ -165,8 +194,9 @@ def test_receipt_mark_paid_requires_assigned_status() -> None:
         paid_by_user_id=payer,
         status="confirmed",
     )
-    can_mark, share = receipt_mark_paid_flags(
+    can_mark, share, payable = receipt_mark_paid_flags(
         receipt, {debtor: Decimal("100.00")}, debtor, {}
     )
     assert can_mark is False
     assert share == Decimal("100.00")
+    assert payable is None

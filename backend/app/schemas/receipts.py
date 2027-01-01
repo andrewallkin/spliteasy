@@ -4,19 +4,37 @@ from decimal import Decimal
 
 from pydantic import BaseModel, Field
 
+from app.schemas.money import Money
+
 
 class ReceiptLineItemIn(BaseModel):
     description: str
-    amount: Decimal  # kept for backwards compat; treated as final_line_total when final_line_total absent
+    amount: Money  # kept for backwards compat; treated as final_line_total when final_line_total absent
     quantity: int = 1
-    price_per_unit: Decimal | None = None
-    line_subtotal: Decimal | None = None
-    line_discount: Decimal = Decimal("0")
-    final_line_total: Decimal | None = None
+    price_per_unit: Money | None = None
+    line_subtotal: Money | None = None
+    line_discount: Money = Decimal("0")
+    final_line_total: Money | None = None
+    shares: list["ShareAssignment"] | None = None
 
 
 class ReceiptUpdateItemsRequest(BaseModel):
+    """Replace a receipt's line items.
+
+    Either no item carries ``shares`` (plain replacement) or every item carries
+    ``shares`` and ``paid_by`` is set (atomic save: items plus assignments are
+    written in one transaction and the receipt stays assigned).
+
+    The atomic save may also carry ``currency`` with
+    ``confirm_currency_conversion`` so converting a foreign receipt to rand and
+    assigning it happens in one transaction — no state exists where the stored
+    foreign amounts count as rand.
+    """
+
     items: list[ReceiptLineItemIn]
+    paid_by: uuid.UUID | None = None
+    currency: str | None = None
+    confirm_currency_conversion: bool = False
 
 
 class ShareAssignment(BaseModel):
@@ -52,6 +70,12 @@ class ReceiptOut(BaseModel):
         from_attributes = True
 
 
+class ReceiptItemAssignmentOut(BaseModel):
+    user_id: uuid.UUID
+    share_type: str
+    share_amount: Decimal
+
+
 class OCRLineItemOut(BaseModel):
     id: uuid.UUID
     description: str
@@ -64,6 +88,7 @@ class OCRLineItemOut(BaseModel):
     final_line_total: Decimal | None = None
     confidence: float = 0.0
     assignee: str | None = None  # user_id if 'full' assignment, None if split
+    assignments: list[ReceiptItemAssignmentOut] = Field(default_factory=list)
 
     class Config:
         from_attributes = True
@@ -76,7 +101,7 @@ class ReceiptWithItemsOut(ReceiptOut):
 class ReceiptPatchRequest(BaseModel):
     nickname: str | None = None
     merchant_name: str | None = None
-    total_amount: Decimal | None = None
+    total_amount: Money | None = None
     currency: str | None = None
 
 
@@ -100,3 +125,4 @@ class ReceiptShareOut(BaseModel):
     splits: list[ReceiptShareLineOut]
     can_mark_paid: bool = False
     my_share_amount: Decimal | None = None
+    mark_paid_amount: Decimal | None = None

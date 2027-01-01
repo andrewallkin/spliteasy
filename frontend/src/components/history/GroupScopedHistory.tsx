@@ -11,7 +11,7 @@ import { useAuth } from '@/context/AuthContext'
 import { useToast } from '@/context/ToastContext'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
 import { groupTheme } from '@/lib/theme'
-import type { GroupHistoryItem } from '@/types/models'
+import type { GroupHistoryItem, Receipt } from '@/types/models'
 import { getErrorMessage } from '@/utils/errors'
 
 import { EntryDetailModal, useExpenseEntryModal } from './EntryDetailSheet'
@@ -46,9 +46,18 @@ type GroupScopedHistoryProps = {
   groupId: string
   variant: 'page' | 'embedded'
   onBalancesChanged?: () => void
+  /** Receipts with confirmed status that are waiting to be assigned. */
+  awaitingReceipts?: Receipt[]
+  onReceiptsChanged?: () => void
 }
 
-export function GroupScopedHistory({ groupId, variant, onBalancesChanged }: GroupScopedHistoryProps) {
+export function GroupScopedHistory({
+  groupId,
+  variant,
+  onBalancesChanged,
+  awaitingReceipts,
+  onReceiptsChanged,
+}: GroupScopedHistoryProps) {
   const [filter, setFilter] = useState<(typeof historyFilters)[number]>('all')
   const [items, setItems] = useState<GroupHistoryItem[]>([])
   const [imageModal, setImageModal] = useState<{
@@ -66,12 +75,13 @@ export function GroupScopedHistory({ groupId, variant, onBalancesChanged }: Grou
     setIsLoading(true)
     try {
       setItems(await getHistory(groupId, filter === 'all' ? undefined : filter))
+      if (onReceiptsChanged) onReceiptsChanged()
     } catch (error) {
       addToast('error', getErrorMessage(error, 'Unable to load history'))
     } finally {
       setIsLoading(false)
     }
-  }, [groupId, filter, addToast])
+  }, [groupId, filter, addToast, onReceiptsChanged])
 
   useEffect(() => {
     void loadHistory()
@@ -93,6 +103,53 @@ export function GroupScopedHistory({ groupId, variant, onBalancesChanged }: Grou
 
   const listBody = (
     <>
+      {(awaitingReceipts?.length ?? 0) > 0 && (
+        <div className="space-y-2 rounded-3xl border-[1.5px] border-amber-200 bg-amber-50/70 p-4">
+          <p className="text-sm font-semibold text-amber-800">
+            {awaitingReceipts!.length} receipt{awaitingReceipts!.length > 1 ? 's' : ''} awaiting assignment
+          </p>
+          <div className="space-y-1.5">
+            {awaitingReceipts!.map((receipt) => (
+              <div
+                key={receipt.id}
+                className="flex items-center justify-between gap-2 rounded-2xl bg-white/80 px-3 py-2.5"
+              >
+                <p className="min-w-0 truncate text-sm font-medium text-amber-900">
+                  {receipt.nickname ?? receipt.merchant_name ?? 'Unnamed receipt'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const syntheticItem: GroupHistoryItem = {
+                      type: 'receipt',
+                      id: receipt.id,
+                      group_id: receipt.group_id,
+                      group_name: '',
+                      timestamp: receipt.created_at,
+                      data: {
+                        status: receipt.status,
+                        nickname: receipt.nickname,
+                        merchant_name: receipt.merchant_name,
+                        total_amount: receipt.total_amount,
+                        currency: receipt.currency,
+                        paid_by_user_id: receipt.paid_by_user_id,
+                        can_mark_paid: false,
+                        splits: [],
+                      },
+                    }
+                    setDetailHistoryItem(syntheticItem)
+                    void receiptModal.openReceiptModal(syntheticItem)
+                  }}
+                  className="shrink-0 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-white transition hover:bg-amber-600"
+                >
+                  Assign
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <FilterChips value={filter} onChange={setFilter} options={filterOptions} aria-label="Filter transactions" />
 
       {isLoading ? (
@@ -154,32 +211,22 @@ export function GroupScopedHistory({ groupId, variant, onBalancesChanged }: Grou
         descriptionDraft={entryModal.descriptionDraft}
         amountDraft={entryModal.amountDraft}
         splitMode={entryModal.splitModeDraft}
+        splitState={entryModal.splitStateDraft}
         paidBy={entryModal.paidByDraft}
-        fullSplitUserId={entryModal.fullSplitUserIdDraft}
-        firstUserPercentage={entryModal.firstUserPercentageDraft}
+        moneyError={entryModal.moneyError}
         onClose={entryModal.closeEntryModal}
         onDescriptionChange={entryModal.setDescriptionDraft}
         onAmountChange={entryModal.setAmountDraft}
-        onSplitModeChange={(value) => {
-          entryModal.setSplitModeDraft(value)
-          if (value === 'full' && entryModal.entryMembers.length > 0) {
-            const fallback = entryModal.entryMembers.find((member) => member.user_id !== entryModal.paidByDraft)?.user_id ?? ''
-            entryModal.setFullSplitUserIdDraft(fallback)
-          }
-        }}
-        onPaidByChange={(value) => {
-          entryModal.setPaidByDraft(value)
-          if (entryModal.splitModeDraft === 'full') {
-            const fallback = entryModal.entryMembers.find((member) => member.user_id !== value)?.user_id ?? ''
-            entryModal.setFullSplitUserIdDraft(fallback)
-          }
-        }}
-        onFullSplitUserIdChange={entryModal.setFullSplitUserIdDraft}
-        onFirstUserPercentageChange={(value) => entryModal.setFirstUserPercentageDraft(Math.max(1, Math.min(99, value)))}
+        onAmountBlur={entryModal.onAmountBlur}
+        onSplitModeChange={entryModal.setSplitModeDraft}
+        onSplitStateChange={entryModal.setSplitStateDraft}
+        onPaidByChange={entryModal.setPaidByDraft}
         onSave={entryModal.onSaveEntry}
         onDelete={entryModal.onDeleteSelectedEntry}
         canMarkPaid={entryModal.canMarkPaid}
         canUndoMarkPaid={entryModal.canUndoMarkPaid}
+        markPaidAmount={entryModal.markPaidAmount}
+        myShareAmount={entryModal.myShareAmount}
         isMarkPaidLoading={entryModal.isMarkPaidLoading}
         onMarkPaid={entryModal.onMarkEntryPaid}
         onUnmarkPaid={entryModal.onUnmarkEntryPaid}
@@ -202,6 +249,8 @@ export function GroupScopedHistory({ groupId, variant, onBalancesChanged }: Grou
         receiptSplits={receiptModal.receiptSplits}
         canMarkPaid={receiptModal.canMarkPaid}
         canUndoMarkPaid={receiptModal.canUndoMarkPaid}
+        markPaidAmount={receiptModal.markPaidAmount}
+        myShareAmount={receiptModal.myShareAmount}
         hasPaidSplits={receiptModal.hasPaidSplits}
         isMarkPaidLoading={receiptModal.isMarkPaidLoading}
         onMarkPaid={receiptModal.onMarkReceiptPaid}
@@ -210,9 +259,11 @@ export function GroupScopedHistory({ groupId, variant, onBalancesChanged }: Grou
         onNicknameChange={receiptModal.setNickname}
         onMerchantNameChange={receiptModal.setMerchantName}
         onTotalAmountChange={receiptModal.setTotalAmount}
+        onTotalAmountBlur={receiptModal.onTotalAmountBlur}
         onCurrencyChange={receiptModal.setCurrency}
         onPaidByChange={receiptModal.setPaidBy}
         onItemChange={receiptModal.onItemChange}
+        onItemAssignChange={receiptModal.onItemAssignChange}
         onItemDelete={receiptModal.onItemDelete}
         onItemAdd={receiptModal.onItemAdd}
         onSave={receiptModal.onSave}

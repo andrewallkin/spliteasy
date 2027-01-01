@@ -33,3 +33,14 @@ export function formatCurrency(amount: number, currencyCode: string = DEFAULT_CU
     currency: resolveCurrencyCode(currencyCode),
   }).format(amount)
 }
+
+/**
+ * Whether a typed currency text counts as South African rand — mirrors the
+ * backend's `is_zar_code` (ZAR plus the printed aliases R / Rand / Rands;
+ * unrecognised text falls back to ZAR, as OCR does).
+ */
+export function isZarCurrencyText(currencyCode?: string | null): boolean {
+  const raw = (currencyCode ?? '').trim()
+  if (raw === '') return true // legacy receipts without a currency count as ZAR
+  return resolveCurrencyCode(raw) === 'ZAR'
+}

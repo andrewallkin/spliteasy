@@ -12,6 +12,21 @@ jobs:
     name: Backend tests
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: splitwise
+          POSTGRES_USER: splitwise
+          POSTGRES_PASSWORD: splitwise
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U splitwise"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -31,6 +46,7 @@ jobs:
           POSTGRES_PASSWORD: splitwise
           POSTGRES_HOST: localhost
           POSTGRES_PORT: "5432"
+          TEST_DATABASE_URL: postgresql+asyncpg://splitwise:splitwise@localhost:5432/splitwise_test
           JWT_SECRET_KEY: test-secret-test-secret-test-secret
           JWT_ACCESS_TOKEN_EXPIRE_MINUTES: "15"
           JWT_REFRESH_TOKEN_EXPIRE_DAYS: "7"
@@ -69,3 +85,6 @@ jobs:
 
       - name: Run TypeScript check
         run: npm run type-check
+
+      - name: Run unit tests
+        run: npm test

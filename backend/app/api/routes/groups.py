@@ -33,7 +33,9 @@ from app.schemas.groups import (
     GroupUpdateRequest,
 )
 from app.services.balances import compute_group_balances, compute_suggested_settlements
+from app.services.currency import is_zar_code
 from app.services.gcs import GCSService, get_gcs_service
+from app.services.group_lock import lock_group
 from app.services.mark_paid import (
     build_entry_split_outs,
     build_receipt_share_lines,
@@ -125,9 +127,16 @@ def _history_entry_flags(
     splits: list[ManualEntrySplit],
     current_user_id: uuid.UUID,
     paid_map: dict,
-) -> tuple[bool, str | None]:
-    can_mark_paid, my_share_amount = entry_mark_paid_flags(entry, splits, current_user_id, paid_map)
-    return can_mark_paid, str(my_share_amount) if my_share_amount is not None else None
+    balances: dict[uuid.UUID, Decimal] | None = None,
+) -> tuple[bool, str | None, str | None]:
+    can_mark_paid, my_share_amount, mark_paid_amount = entry_mark_paid_flags(
+        entry, splits, current_user_id, paid_map, balances
+    )
+    return (
+        can_mark_paid,
+        str(my_share_amount) if my_share_amount is not None else None,
+        str(mark_paid_amount) if mark_paid_amount is not None else None,
+    )
 
 
 async def _receipt_share_totals_by_receipt_id(
@@ -189,11 +198,41 @@ def _history_receipt_flags(
     share_totals: dict[uuid.UUID, Decimal],
     current_user_id: uuid.UUID,
     paid_map: dict,
-) -> tuple[bool, str | None]:
-    can_mark_paid, my_share_amount = receipt_mark_paid_flags(
-        receipt, share_totals, current_user_id, paid_map
+    balances: dict[uuid.UUID, Decimal] | None = None,
+) -> tuple[bool, str | None, str | None]:
+    can_mark_paid, my_share_amount, mark_paid_amount = receipt_mark_paid_flags(
+        receipt, share_totals, current_user_id, paid_map, balances
     )
-    return can_mark_paid, str(my_share_amount) if my_share_amount is not None else None
+    return (
+        can_mark_paid,
+        str(my_share_amount) if my_share_amount is not None else None,
+        str(mark_paid_amount) if mark_paid_amount is not None else None,
+    )
+
+
+async def _history_balances_by_group(
+    db: AsyncSession, group_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, dict[uuid.UUID, Decimal]]:
+    return {group_id: await compute_group_balances(db, group_id) for group_id in group_ids}
+
+
+async def _history_display_name_map(
+    db: AsyncSession,
+    member_rows: list[GroupMember],
+    referenced_user_ids: set[uuid.UUID],
+) -> dict[uuid.UUID, str]:
+    """Display names for members plus any referenced (former) user, labelled accordingly."""
+    member_ids = {member.user_id for member in member_rows}
+    ids = member_ids | referenced_user_ids
+    users = (await db.scalars(select(User).where(User.id.in_(ids)))).all() if ids else []
+    name_map = {user.id: user.display_name for user in users}
+    out: dict[uuid.UUID, str] = {}
+    for uid in ids:
+        name = name_map.get(uid, "Unknown")
+        if uid not in member_ids and name != "Unknown":
+            name = f"{name} (former member)"
+        out[uid] = name
+    return out
 
 
 def _generate_join_code() -> str:
@@ -264,9 +303,6 @@ async def join_group_by_code(
         raise HTTPException(status_code=409, detail="Invitation already used")
     if invitation.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Invitation has expired")
-    members = (
-        await db.scalars(select(GroupMember).where(GroupMember.group_id == invitation.group_id))
-    ).all()
     already_member = await db.scalar(
         select(GroupMember).where(
             GroupMember.group_id == invitation.group_id,
@@ -275,6 +311,7 @@ async def join_group_by_code(
     )
     if already_member:
         raise HTTPException(status_code=409, detail="You are already a member of this group")
+    await lock_group(db, invitation.group_id)
     db.add(
         GroupMember(
             group_id=invitation.group_id,
@@ -318,13 +355,10 @@ async def global_history(
             select(GroupMember).where(GroupMember.group_id.in_(target_group_ids))
         )
     ).all()
-    member_user_ids = {group_member.user_id for group_member in group_members}
-    users = (
-        await db.scalars(select(User).where(User.id.in_(member_user_ids)))
-    ).all()
-    user_map = {member.id: member.display_name for member in users}
 
     items: list[dict] = []
+    group_balances = await _history_balances_by_group(db, target_group_ids)
+
     if type in (None, "receipt"):
         receipts = (
             await db.scalars(
@@ -340,6 +374,10 @@ async def global_history(
             entry_ids=[],
             receipt_ids=[r.id for r in receipts],
         )
+        referenced = {r.paid_by_user_id or r.uploaded_by for r in receipts}
+        for totals in receipt_share_totals.values():
+            referenced.update(totals.keys())
+        user_map = await _history_display_name_map(db, group_members, referenced)
         receipt_splits_payload = _history_receipt_splits_payload(
             receipts, receipt_share_totals, user_map, paid_map
         )
@@ -371,13 +409,22 @@ async def global_history(
                         receipt_share_totals.get(receipt.id, {}),
                         user.id,
                         paid_map,
+                        group_balances.get(receipt.group_id),
                     )[0],
                     "my_share_amount": _history_receipt_flags(
                         receipt,
                         receipt_share_totals.get(receipt.id, {}),
                         user.id,
                         paid_map,
+                        group_balances.get(receipt.group_id),
                     )[1],
+                    "mark_paid_amount": _history_receipt_flags(
+                        receipt,
+                        receipt_share_totals.get(receipt.id, {}),
+                        user.id,
+                        paid_map,
+                        group_balances.get(receipt.group_id),
+                    )[2],
                 },
             } for receipt in receipts]
         )
@@ -391,6 +438,10 @@ async def global_history(
             entry_ids=[e.id for e in entries],
             receipt_ids=[],
         )
+        referenced = {entry.created_by for entry in entries}
+        for splits in splits_by_entry.values():
+            referenced.update(split.user_id for split in splits)
+        user_map = await _history_display_name_map(db, group_members, referenced)
         splits_payload = _history_entry_splits_payload(entries, splits_by_entry, user_map, paid_map)
         items.extend(
             [{
@@ -410,13 +461,22 @@ async def global_history(
                         splits_by_entry.get(entry.id, []),
                         user.id,
                         paid_map,
+                        group_balances.get(entry.group_id),
                     )[0],
                     "my_share_amount": _history_entry_flags(
                         entry,
                         splits_by_entry.get(entry.id, []),
                         user.id,
                         paid_map,
+                        group_balances.get(entry.group_id),
                     )[1],
+                    "mark_paid_amount": _history_entry_flags(
+                        entry,
+                        splits_by_entry.get(entry.id, []),
+                        user.id,
+                        paid_map,
+                        group_balances.get(entry.group_id),
+                    )[2],
                 },
             } for entry in entries]
         )
@@ -430,6 +490,8 @@ async def global_history(
                 )
             )
         ).all()
+        referenced = {s.paid_by for s in settlements} | {s.paid_to for s in settlements}
+        user_map = await _history_display_name_map(db, group_members, referenced)
         items.extend(
             [{
                 "type": "settlement",
@@ -675,6 +737,7 @@ async def join_group(
         raise HTTPException(status_code=409, detail="Invitation already used")
     if invitation.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Invitation has expired")
+    await lock_group(db, group_id)
     db.add(GroupMember(group_id=group_id, user_id=user.id, invited_by=invitation.invited_by, role="member"))
     invitation.accepted_at = datetime.now(timezone.utc)
     await db.commit()
@@ -696,6 +759,25 @@ async def remove_member(
         raise HTTPException(status_code=404, detail="Member not found")
     if not _is_group_owner(membership.role) and user.id != user_id:
         raise HTTPException(status_code=403, detail="Only owner can remove others")
+
+    await lock_group(db, group_id)
+    totals = await compute_group_balances(db, group_id)
+    balance = totals.get(user_id, Decimal("0.00"))
+    if balance != 0:
+        target_user = await db.get(User, user_id)
+        name = target_user.display_name if target_user else "This member"
+        if balance < 0:
+            detail = (
+                f"{name} must settle their balance before leaving the group "
+                f"(owes R{abs(balance):.2f})"
+            )
+        else:
+            detail = (
+                f"{name} must settle their balance before leaving the group "
+                f"(is owed R{balance:.2f})"
+            )
+        raise HTTPException(status_code=409, detail=detail)
+
     await db.delete(target)
     await db.commit()
     return None
@@ -709,6 +791,30 @@ async def get_balances(
 ):
     await require_group_member(group_id, user, db)
     totals = await compute_group_balances(db, group_id)
+    members = (await db.scalars(select(GroupMember).where(GroupMember.group_id == group_id))).all()
+    member_ids = {member.user_id for member in members}
+    user_ids = list(totals.keys())
+    users = (
+        (await db.scalars(select(User).where(User.id.in_(user_ids)))).all() if user_ids else []
+    )
+    name_map = {u.id: u.display_name for u in users}
+
+    balance_items = []
+    for uid in sorted(totals, key=lambda value: str(value)):
+        amount = totals[uid]
+        is_former = uid not in member_ids
+        if is_former and amount == 0:
+            # Former members with a zero balance no longer appear anywhere.
+            continue
+        balance_items.append(
+            {
+                "user_id": uid,
+                "net_amount": Decimal(amount),
+                "display_name": name_map.get(uid, "Unknown"),
+                "is_former_member": is_former,
+            }
+        )
+
     # Persist latest computed snapshot.
     for member_id, amount in totals.items():
         row = await db.scalar(
@@ -719,12 +825,30 @@ async def get_balances(
         else:
             row.net_amount = amount
     await db.commit()
-    total_owed = sum(abs(v) for v in totals.values() if v < 0)
+
+    excluded = (
+        await db.scalars(
+            select(Receipt).where(Receipt.group_id == group_id)
+        )
+    ).all()
+    excluded_receipts = [
+        {
+            "id": receipt.id,
+            "nickname": receipt.nickname,
+            "merchant_name": receipt.merchant_name,
+            "currency": receipt.currency,
+            "total_amount": receipt.total_amount,
+        }
+        for receipt in excluded
+        if not is_zar_code(receipt.currency)
+    ]
+
     return GroupBalanceResponse(
         group_id=group_id,
-        balances=[{"user_id": uid, "net_amount": Decimal(v)} for uid, v in totals.items()],
+        balances=balance_items,
         is_settled=all(v == 0 for v in totals.values()),
-        total_owed=Decimal(total_owed),
+        total_owed=Decimal(sum(abs(v) for v in totals.values() if v < 0)),
+        excluded_receipts=excluded_receipts,
     )
 
 
@@ -736,21 +860,31 @@ async def suggested_settlements(
 ):
     await require_group_member(group_id, user, db)
     totals = await compute_group_balances(db, group_id)
+    members = (await db.scalars(select(GroupMember).where(GroupMember.group_id == group_id))).all()
+    member_ids = {member.user_id for member in members}
     transfers = compute_suggested_settlements(totals)
 
-    # Resolve display names
-    members = (await db.scalars(select(GroupMember).where(GroupMember.group_id == group_id))).all()
-    name_map: dict[uuid.UUID, str] = {}
-    for m in members:
-        u = await db.get(User, m.user_id)
-        name_map[m.user_id] = u.display_name if u else "Unknown"
+    # Resolve display names, including legacy former members with a non-zero balance.
+    referenced = {t["from_user_id"] for t in transfers} | {t["to_user_id"] for t in transfers}
+    users = (
+        (await db.scalars(select(User).where(User.id.in_(list(referenced))))).all()
+        if referenced
+        else []
+    )
+    name_map = {u.id: u.display_name for u in users}
+
+    def label(uid: uuid.UUID) -> str:
+        name = name_map.get(uid, "Unknown")
+        if uid not in member_ids and name != "Unknown":
+            name = f"{name} (former member)"
+        return name
 
     return [
         SuggestedSettlement(
             from_user_id=t["from_user_id"],
-            from_display_name=name_map.get(t["from_user_id"], "Unknown"),
+            from_display_name=label(t["from_user_id"]),
             to_user_id=t["to_user_id"],
-            to_display_name=name_map.get(t["to_user_id"], "Unknown"),
+            to_display_name=label(t["to_user_id"]),
             amount=t["amount"],
         )
         for t in transfers
@@ -768,10 +902,7 @@ async def history(
     await require_group_member(group_id, user, db)
     group = await db.get(Group, group_id)
     members = (await db.scalars(select(GroupMember).where(GroupMember.group_id == group_id))).all()
-    user_map: dict[uuid.UUID, str] = {}
-    for m in members:
-        u = await db.get(User, m.user_id)
-        user_map[m.user_id] = u.display_name if u else "unknown"
+    balances = await compute_group_balances(db, group_id)
 
     items: list[dict] = []
     if type in (None, "receipt"):
@@ -787,10 +918,24 @@ async def history(
             entry_ids=[],
             receipt_ids=[r.id for r in receipts],
         )
+        referenced = {r.paid_by_user_id or r.uploaded_by for r in receipts}
+        for totals in receipt_share_totals.values():
+            referenced.update(totals.keys())
+        user_map = await _history_display_name_map(db, members, referenced)
         receipt_splits_payload = _history_receipt_splits_payload(
             receipts, receipt_share_totals, user_map, paid_map
         )
         receipt_image_urls = await asyncio.to_thread(signed_urls_for_receipts, list(receipts), gcs)
+        receipt_flags_by_receipt = {
+            r.id: _history_receipt_flags(
+                r,
+                receipt_share_totals.get(r.id, {}),
+                user.id,
+                paid_map,
+                balances,
+            )
+            for r in receipts
+        }
         items.extend(
             [{
                 "type": "receipt",
@@ -810,18 +955,9 @@ async def history(
                     "image_count": r.image_count,
                     "image_urls": receipt_image_urls.get(r.id, []),
                     "splits": receipt_splits_payload.get(r.id, []),
-                    "can_mark_paid": _history_receipt_flags(
-                        r,
-                        receipt_share_totals.get(r.id, {}),
-                        user.id,
-                        paid_map,
-                    )[0],
-                    "my_share_amount": _history_receipt_flags(
-                        r,
-                        receipt_share_totals.get(r.id, {}),
-                        user.id,
-                        paid_map,
-                    )[1],
+                    "can_mark_paid": receipt_flags_by_receipt[r.id][0],
+                    "my_share_amount": receipt_flags_by_receipt[r.id][1],
+                    "mark_paid_amount": receipt_flags_by_receipt[r.id][2],
                 },
             } for r in receipts]
         )
@@ -833,7 +969,21 @@ async def history(
             entry_ids=[e.id for e in entries],
             receipt_ids=[],
         )
+        referenced = {entry.created_by for entry in entries}
+        for splits in splits_by_entry.values():
+            referenced.update(split.user_id for split in splits)
+        user_map = await _history_display_name_map(db, members, referenced)
         splits_payload = _history_entry_splits_payload(entries, splits_by_entry, user_map, paid_map)
+        entry_flags_by_entry = {
+            e.id: _history_entry_flags(
+                e,
+                splits_by_entry.get(e.id, []),
+                user.id,
+                paid_map,
+                balances,
+            )
+            for e in entries
+        }
         items.extend(
             [{
                 "type": "entry",
@@ -847,18 +997,9 @@ async def history(
                     "split_type": e.split_type,
                     "created_by": user_map.get(e.created_by, "unknown"),
                     "splits": splits_payload.get(e.id, []),
-                    "can_mark_paid": _history_entry_flags(
-                        e,
-                        splits_by_entry.get(e.id, []),
-                        user.id,
-                        paid_map,
-                    )[0],
-                    "my_share_amount": _history_entry_flags(
-                        e,
-                        splits_by_entry.get(e.id, []),
-                        user.id,
-                        paid_map,
-                    )[1],
+                    "can_mark_paid": entry_flags_by_entry[e.id][0],
+                    "my_share_amount": entry_flags_by_entry[e.id][1],
+                    "mark_paid_amount": entry_flags_by_entry[e.id][2],
                 },
             } for e in entries]
         )
@@ -872,6 +1013,8 @@ async def history(
                 )
             )
         ).all()
+        referenced = {s.paid_by for s in settlements} | {s.paid_to for s in settlements}
+        user_map = await _history_display_name_map(db, members, referenced)
         items.extend(
             [{
                 "type": "settlement",

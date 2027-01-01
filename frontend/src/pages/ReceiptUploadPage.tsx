@@ -3,7 +3,6 @@ import { useBlocker, useNavigate, useParams, useSearchParams } from 'react-route
 
 import { deleteReceipt, getGroupMembers, updateReceiptItems, uploadReceipt } from '@/api/groups'
 import { api } from '@/api/client'
-import { Avatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
@@ -18,13 +17,21 @@ import { Select } from '@/components/ui/Select'
 import { StickyFooter } from '@/components/ui/StickyFooter'
 import { useAuth } from '@/context/AuthContext'
 import { useToast } from '@/context/ToastContext'
+import {
+  ItemAssignControls,
+  assigneesFromState,
+  assignStateFor,
+} from '@/components/receipt/ItemAssignControls'
 import { TotalGapBanner } from '@/components/receipt/TotalGapBanner'
 import { useConfirmDialog } from '@/hooks/useConfirmDialog'
-import { defaultPayerId, twoPersonAssignOptions, twoPersonPaidByOptions } from '@/lib/memberLabels'
+import { sharesFromAssignees } from '@/lib/assignmentPayload'
+import { defaultPayerId, twoPersonPaidByOptions } from '@/lib/memberLabels'
 import { groupTheme } from '@/lib/theme'
 import type { GroupMember, OCRLineItem, Receipt } from '@/types/models'
-import { DEFAULT_CURRENCY, formatCurrency } from '@/utils/currency'
-import { getErrorMessage } from '@/utils/errors'
+import { DEFAULT_CURRENCY, formatCurrency, isZarCurrencyText } from '@/utils/currency'
+import { getBalanceChangeDetail, getErrorMessage, type BalanceChangeDetail } from '@/utils/errors'
+import { allocateEqual, toCents } from '@/utils/allocation'
+import { isMoneyTextValid, parseMoneyInput } from '@/utils/money'
 
 type Step = 'capture' | 'processing' | 'confirm' | 'summary'
 
@@ -40,9 +47,9 @@ type DraftItem = {
   confidence: number
   /** 2-user mode: 'me' | 'split' | partner-user-id */
   assignee: string
-  /** 3+ user mode: 'equal' (all members) or 'custom' (subset) */
+  /** Any group size: equal among all members, or a custom subset. */
   assigneeMode: 'equal' | 'custom'
-  /** 3+ user mode: user IDs selected for custom split */
+  /** User ids selected for the custom subset. */
   customAssignees: string[]
   isManual: boolean
 }
@@ -74,6 +81,10 @@ function blankItem(key: string, allMemberIds: string[]): DraftItem {
 }
 
 function fromOCRItem(item: OCRLineItem, index: number, allMemberIds: string[]): DraftItem {
+  // Honour assignments stored on the backend draft (resume flow) when present.
+  const saved = (item.assignments ?? []).map((assignment) => assignment.user_id)
+  const assignees = saved.length > 0 ? saved : [...allMemberIds]
+  const assigneeMode = assignees.length === allMemberIds.length ? 'equal' : 'custom'
   return {
     key: String(index),
     description: item.description,
@@ -84,86 +95,10 @@ function fromOCRItem(item: OCRLineItem, index: number, allMemberIds: string[]): 
     final_line_total: item.final_line_total ?? item.amount,
     confidence: item.confidence ?? 1,
     assignee: 'split',
-    assigneeMode: 'equal',
-    customAssignees: [...allMemberIds],
+    assigneeMode,
+    customAssignees: [...assignees],
     isManual: false,
   }
-}
-
-type AssignOption = { value: string; label: string }
-
-function ReceiptLineItemAssignControls({
-  item,
-  isMultiUser,
-  members,
-  twoUserAssignOptions,
-  updateItem,
-  toggleItemMember,
-}: {
-  item: DraftItem
-  isMultiUser: boolean
-  members: GroupMember[]
-  twoUserAssignOptions: AssignOption[]
-  updateItem: (key: string, patch: Partial<DraftItem>) => void
-  toggleItemMember: (itemKey: string, userId: string) => void
-}) {
-  if (isMultiUser) {
-    return (
-      <div className="space-y-2">
-        <SegmentedControl
-          value={item.assigneeMode}
-          onChange={(value) => {
-            if (value === 'equal') {
-              updateItem(item.key, { assigneeMode: 'equal' })
-            } else {
-              updateItem(item.key, {
-                assigneeMode: 'custom',
-                customAssignees: [...members.map((m) => m.user_id)],
-              })
-            }
-          }}
-          options={[
-            { value: 'equal', label: 'Equal' },
-            { value: 'custom', label: 'Custom' },
-          ]}
-          size="md"
-          aria-label="Assign to"
-        />
-        {item.assigneeMode === 'custom' && (
-          <div className="flex flex-wrap gap-1.5">
-            {members.map((m) => {
-              const active = item.customAssignees.includes(m.user_id)
-              return (
-                <button
-                  key={m.user_id}
-                  type="button"
-                  onClick={() => toggleItemMember(item.key, m.user_id)}
-                  className={`flex min-h-[44px] items-center gap-1.5 rounded-full border-[1.5px] px-3 py-1.5 text-xs font-bold transition ${
-                    active
-                      ? 'border-violet-400 bg-violet-50 text-violet-700'
-                      : 'border-line bg-white text-ink-secondary'
-                  }`}
-                >
-                  <Avatar name={m.display_name} colorKey={m.user_id} size="xs" />
-                  {m.display_name}
-                </button>
-              )
-            })}
-          </div>
-        )}
-      </div>
-    )
-  }
-
-  return (
-    <SegmentedControl
-      value={item.assignee}
-      onChange={(value) => updateItem(item.key, { assignee: value })}
-      options={twoUserAssignOptions}
-      size="md"
-      aria-label="Assign to"
-    />
-  )
 }
 
 export function ReceiptUploadPage() {
@@ -192,7 +127,6 @@ export function ReceiptUploadPage() {
   const [forceExpandedItemKeys, setForceExpandedItemKeys] = useState<Set<string>>(() => new Set())
 
   const theme = groupTheme(id)
-  const isMultiUser = members.length > 2
   const stepIndex = ['capture', 'processing', 'confirm', 'summary'].indexOf(step) + 1
 
   // Load group members on mount so we have them ready for the confirm step
@@ -258,60 +192,29 @@ export function ReceiptUploadPage() {
   const me = members.find((member) => member.user_id === user?.id) ?? members[0]
   const partner = members.find((member) => member.user_id !== me?.user_id)
 
-  // Live split summary for 2-user mode
-  const splitSummary2 = useMemo(() => {
-    if (isMultiUser || !me || !partner) return null
-    let meShare = 0
-    let partnerShare = 0
+  // Live per-member split summary (any group size), matching backend rounding.
+  const splitSummary = useMemo(() => {
+    if (members.length < 2) return null
+    const memberIds = members.map((member) => member.user_id)
+    const sharesCents: Record<string, number> = {}
+    for (const member of members) sharesCents[member.user_id] = 0
     for (const item of items) {
-      const total = parseFloat(item.final_line_total) || 0
-      if (item.assignee === me.user_id) {
-        meShare += total
-      } else if (item.assignee === partner.user_id) {
-        partnerShare += total
-      } else {
-        meShare += total / 2
-        partnerShare += total / 2
+      const total = toCents(item.final_line_total) ?? 0
+      const state = assignStateFor(item, members)
+      const assignees = assigneesFromState(state, memberIds)
+      if (assignees.length === 0) continue
+      const allocated = allocateEqual(total, assignees)
+      for (const uid of assignees) {
+        if (sharesCents[uid] === undefined) continue
+        sharesCents[uid] += allocated[uid] ?? 0
       }
     }
-
-    let meOwes = meShare
-    let partnerOwes = partnerShare
-    if (paidBy === me.user_id) {
-      meOwes = 0
-    } else if (paidBy === partner.user_id) {
-      partnerOwes = 0
+    const owes: Record<string, number> = {}
+    for (const member of members) {
+      owes[member.user_id] = member.user_id === paidBy ? 0 : sharesCents[member.user_id]
     }
-
-    return { meShare, partnerShare, meOwes, partnerOwes }
-  }, [items, me, paidBy, partner, isMultiUser])
-
-  // Live split summary for 3+ user mode
-  const splitSummaryMulti = useMemo(() => {
-    if (!isMultiUser || members.length < 2) return null
-    const shares: Record<string, number> = {}
-    for (const m of members) shares[m.user_id] = 0
-
-    for (const item of items) {
-      const total = parseFloat(item.final_line_total) || 0
-      if (item.assigneeMode === 'equal') {
-        const perPerson = total / members.length
-        for (const m of members) shares[m.user_id] += perPerson
-      } else {
-        const assignees = item.customAssignees
-        if (assignees.length === 0) continue
-        const perPerson = total / assignees.length
-        for (const uid of assignees) {
-          if (shares[uid] !== undefined) shares[uid] += perPerson
-        }
-      }
-    }
-
-    return shares
-  }, [items, members, isMultiUser])
-
-  // Determine paid-by partner (the other member) — 2-user mode only
-  const partnerId = paidBy === me?.user_id ? partner?.user_id ?? '' : me?.user_id ?? ''
+    return { sharesCents, owes }
+  }, [items, members, paidBy])
 
   function updateItem(key: string, patch: Partial<DraftItem>) {
     setItems((prev) =>
@@ -327,21 +230,6 @@ export function ReceiptUploadPage() {
           next.final_line_total = (sub - disc).toFixed(2)
         }
         return next
-      }),
-    )
-  }
-
-  function toggleItemMember(itemKey: string, userId: string) {
-    setItems((prev) =>
-      prev.map((it) => {
-        if (it.key !== itemKey) return it
-        const current = new Set(it.customAssignees)
-        if (current.has(userId)) {
-          if (current.size > 1) current.delete(userId)
-        } else {
-          current.add(userId)
-        }
-        return { ...it, customAssignees: Array.from(current) }
       }),
     )
   }
@@ -412,76 +300,88 @@ export function ReceiptUploadPage() {
       addToast('error', 'Select who paid')
       return
     }
+    const parsedTotal = parseMoneyInput(totalAmount)
+    if (totalAmount.trim() !== '' && !parsedTotal.ok) {
+      addToast('error', parsedTotal.error)
+      return
+    }
+    const memberIds = members.map((member) => member.user_id)
+    for (const item of items) {
+      const state = assignStateFor(item, members)
+      if (state.mode === 'custom' && state.selected.length === 0) {
+        addToast('error', 'Choose at least one person for every item')
+        return
+      }
+      if (!isMoneyTextValid(item.final_line_total) || !isMoneyTextValid(item.price_per_unit)) {
+        addToast('error', 'Amounts must have at most 2 decimal places')
+        return
+      }
+    }
 
     setIsSaving(true)
     try {
-      // 1. Patch receipt-level fields (nickname, merchant)
-      await api.patch(`/receipts/${receipt.id}`, {
+      // 1. Atomic save: line items and assignments in one request, so a failed
+      // save cannot leave an assigned receipt without assignments.
+      const itemsPayload = items.map((item) => {
+        const state = assignStateFor(item, members)
+        const assignees = assigneesFromState(state, memberIds)
+        const shares = sharesFromAssignees(assignees)
+        return {
+          description: item.description || 'Item',
+          amount: (parseFloat(item.final_line_total) || 0).toFixed(2),
+          quantity: parseInt(item.quantity) || 1,
+          price_per_unit: item.price_per_unit || null,
+          line_subtotal: item.line_subtotal || null,
+          line_discount: item.line_discount || '0.00',
+          final_line_total: item.final_line_total || null,
+          shares,
+        }
+      })
+      const receiptPayload = {
         nickname: nickname || null,
         merchant_name: merchantName || null,
-        total_amount: totalAmount ? parseFloat(totalAmount) : null,
+        total_amount: totalAmount.trim() === '' ? null : parsedTotal.ok ? parsedTotal.text : null,
+      }
+      try {
+        await updateReceiptItems(receipt.id, { items: itemsPayload, paid_by: paidBy })
+        // 2. Receipt-level fields (nickname, merchant, total)
+        await api.patch(`/receipts/${receipt.id}`, receiptPayload)
+      } catch (saveError) {
+        const detail = getBalanceChangeDetail(saveError)
+        if (!detail) throw saveError
+        setIsSaving(false)
+        await confirmAndSave(itemsPayload, receiptPayload, detail)
+        return
+      }
+
+      setStep('summary')
+    } catch (error) {
+      addToast('error', getErrorMessage(error, 'Unable to save receipt'))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  async function confirmAndSave(
+    itemsPayload: unknown,
+    receiptPayload: unknown,
+    detail: BalanceChangeDetail,
+  ) {
+    const lines = detail.changes
+      .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
+      .join('\n')
+    const confirmed = await discardConfirm.confirm({
+      title: 'This changes balances',
+      message: `${detail.message}\n\n${lines}`,
+      confirmLabel: 'Save anyway',
+    })
+    if (!confirmed) return
+    setIsSaving(true)
+    try {
+      await updateReceiptItems(receipt!.id, itemsPayload, true)
+      await api.patch(`/receipts/${receipt!.id}`, receiptPayload, {
+        params: { confirm_balance_change: true },
       })
-
-      // 2. Update line items
-      const itemsPayload = items.map((item) => ({
-        description: item.description || 'Item',
-        amount: parseFloat(item.final_line_total) || 0,
-        quantity: parseInt(item.quantity) || 1,
-        price_per_unit: parseFloat(item.price_per_unit) || null,
-        line_subtotal: parseFloat(item.line_subtotal) || null,
-        line_discount: parseFloat(item.line_discount) || 0,
-        final_line_total: parseFloat(item.final_line_total) || null,
-      }))
-      await updateReceiptItems(receipt.id, { items: itemsPayload })
-
-      // 3. Fetch updated line items (to get the fresh IDs after PUT recreates them)
-      const savedItems = (await api.get<OCRLineItem[]>(`/receipts/${receipt.id}/items`)).data
-
-      // 4. Build assignments using fresh IDs mapped by sort order
-      const assignments = savedItems.map((saved, index) => {
-        const draft = items[index]
-
-        if (isMultiUser) {
-          // 3+ user mode
-          if (draft.assigneeMode === 'custom' && draft.customAssignees.length === 1) {
-            // Single user selected → full assignment
-            return {
-              line_item_id: saved.id,
-              shares: [{ user_id: draft.customAssignees[0], share_type: 'full' }],
-            }
-          }
-          // Equal among all or custom subset
-          const userIds = draft.assigneeMode === 'equal'
-            ? members.map((m) => m.user_id)
-            : draft.customAssignees
-          return {
-            line_item_id: saved.id,
-            shares: userIds.map((uid) => ({ user_id: uid, share_type: 'equal' })),
-          }
-        }
-
-        // 2-user mode (unchanged logic)
-        const assignee = draft?.assignee ?? 'split'
-        if (assignee === me?.user_id || assignee === partner?.user_id) {
-          return {
-            line_item_id: saved.id,
-            shares: [{ user_id: assignee, share_type: 'full' }],
-          }
-        }
-        return {
-          line_item_id: saved.id,
-          shares: [
-            { user_id: paidBy, share_type: 'equal' },
-            { user_id: partnerId, share_type: 'equal' },
-          ],
-        }
-      })
-
-      await api.post(`/receipts/${receipt.id}/assign`, {
-        paid_by: paidBy,
-        assignments,
-      })
-
       setStep('summary')
     } catch (error) {
       addToast('error', getErrorMessage(error, 'Unable to save receipt'))
@@ -539,7 +439,6 @@ export function ReceiptUploadPage() {
     })
   }
 
-  const twoUserAssignOptions = twoPersonAssignOptions(members, user?.id)
   const twoUserPaidByOptions = twoPersonPaidByOptions(members, user?.id)
 
   return (
@@ -687,6 +586,12 @@ export function ReceiptUploadPage() {
               )}
             </Card>
 
+            {!isZarCurrencyText(currency) && (
+              <p className="rounded-[20px] border-[1.5px] border-orange-200 bg-orange-50/60 px-3 py-2 text-xs font-semibold leading-5 text-orange-700">
+                This receipt is in {currency}. SplitEasy balances use ZAR — convert the amounts to
+                rand and change the currency to ZAR before assigning.
+              </p>
+            )}
             <TotalGapBanner items={items} totalAmount={totalAmount} currency={currency} />
 
             <div className="flex items-center justify-between gap-2 px-0.5">
@@ -729,13 +634,15 @@ export function ReceiptUploadPage() {
                   {!expanded && (
                     <div className="mt-2" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                       <Field label="Assign to">
-                        <ReceiptLineItemAssignControls
-                          item={item}
-                          isMultiUser={isMultiUser}
+                        <ItemAssignControls
+                          value={assignStateFor(item, members)}
                           members={members}
-                          twoUserAssignOptions={twoUserAssignOptions}
-                          updateItem={updateItem}
-                          toggleItemMember={toggleItemMember}
+                          onChange={(next) =>
+                            updateItem(item.key, {
+                              assigneeMode: next.mode === 'all' ? 'equal' : 'custom',
+                              customAssignees: next.selected,
+                            })
+                          }
                         />
                       </Field>
                     </div>
@@ -810,13 +717,15 @@ export function ReceiptUploadPage() {
                       </div>
 
                       <Field label="Assign to">
-                        <ReceiptLineItemAssignControls
-                          item={item}
-                          isMultiUser={isMultiUser}
+                        <ItemAssignControls
+                          value={assignStateFor(item, members)}
                           members={members}
-                          twoUserAssignOptions={twoUserAssignOptions}
-                          updateItem={updateItem}
-                          toggleItemMember={toggleItemMember}
+                          onChange={(next) =>
+                            updateItem(item.key, {
+                              assigneeMode: next.mode === 'all' ? 'equal' : 'custom',
+                              customAssignees: next.selected,
+                            })
+                          }
                         />
                       </Field>
                     </div>
@@ -834,50 +743,18 @@ export function ReceiptUploadPage() {
               Add item
             </button>
 
-            {isMultiUser && splitSummaryMulti && (
+            {splitSummary && (
               <div className={`space-y-2 rounded-3xl border-[1.5px] p-4 ${theme.soft} ${theme.softBorder}`}>
                 <h3 className="text-xs font-bold uppercase tracking-wide text-ink-tertiary">Split Summary</h3>
-                <p className="text-[10px] font-bold uppercase tracking-wide text-ink-tertiary">Allocation</p>
+                <p className="text-[10px] font-bold uppercase tracking-wide text-ink-tertiary">Owes</p>
                 {members.map((m) => (
                   <div key={m.user_id} className="flex justify-between text-sm">
-                    <span className="text-ink-secondary">{m.display_name}</span>
+                    <span className="text-ink-secondary">{m.display_name}{m.user_id === user?.id ? ' (you)' : ''}</span>
                     <span className="font-bold tabular-nums text-ink">
-                      {formatCurrency(splitSummaryMulti[m.user_id] ?? 0, currency)}
+                      {formatCurrency((splitSummary.owes[m.user_id] ?? 0) / 100, currency)}
                     </span>
                   </div>
                 ))}
-              </div>
-            )}
-
-            {!isMultiUser && splitSummary2 && me && partner && (
-              <div className={`space-y-2 rounded-3xl border-[1.5px] p-4 ${theme.soft} ${theme.softBorder}`}>
-                <h3 className="text-xs font-bold uppercase tracking-wide text-ink-tertiary">Split Summary</h3>
-                <p className="text-[10px] font-bold uppercase tracking-wide text-ink-tertiary">Allocation</p>
-                <div className="flex justify-between text-sm">
-                  <span className="text-ink-secondary">{partner.display_name} share</span>
-                  <span className="font-bold tabular-nums text-ink">
-                    {formatCurrency(splitSummary2.partnerShare, currency)}
-                  </span>
-                </div>
-                <div className="flex justify-between text-sm">
-                  <span className="text-ink-secondary">{me.display_name} share</span>
-                  <span className="font-bold tabular-nums text-ink">
-                    {formatCurrency(splitSummary2.meShare, currency)}
-                  </span>
-                </div>
-                <p className="pt-1 text-[10px] font-bold uppercase tracking-wide text-ink-tertiary">Owes</p>
-                <div className="flex justify-between text-sm font-extrabold">
-                  <span className="text-ink-secondary">{partner.display_name} owes</span>
-                  <span className="tabular-nums text-ink">
-                    {formatCurrency(splitSummary2.partnerOwes, currency)}
-                  </span>
-                </div>
-                <div className="flex justify-between text-sm font-extrabold">
-                  <span className="text-ink-secondary">{me.display_name} owes</span>
-                  <span className="tabular-nums text-ink">
-                    {formatCurrency(splitSummary2.meOwes, currency)}
-                  </span>
-                </div>
               </div>
             )}
           </div>

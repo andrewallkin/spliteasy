@@ -10,6 +10,7 @@ from app.models.group_member import GroupMember
 from app.models.line_item import ItemAssignment, LineItem
 from app.models.manual_entry import ManualEntry, ManualEntrySplit, Settlement
 from app.models.receipt import Receipt
+from app.services.currency import is_zar_code
 
 
 def accumulate_group_balances(
@@ -38,6 +39,10 @@ def accumulate_group_balances(
         status = receipt.status.value if hasattr(receipt.status, "value") else str(receipt.status)
         if status != "assigned":
             continue
+        if not is_zar_code(receipt.currency):
+            # Foreign-currency receipts are excluded from ZAR balances; they show
+            # up in GroupBalanceResponse.excluded_receipts instead.
+            continue
         payer_id = receipt.paid_by_user_id or receipt.uploaded_by
         for item in items_by_receipt.get(receipt.id, []):
             for assignment in assignments_by_item.get(item.id, []):
@@ -63,13 +68,26 @@ def accumulate_group_balances(
     return totals
 
 
-async def compute_group_balances(db: AsyncSession, group_id: uuid.UUID) -> dict[uuid.UUID, Decimal]:
+async def compute_group_balances(
+    db: AsyncSession,
+    group_id: uuid.UUID,
+    exclude_entry_ids: set[uuid.UUID] | None = None,
+    exclude_receipt_ids: set[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, Decimal]:
     members = (
-        await db.scalars(select(GroupMember).where(GroupMember.group_id == group_id))
+        await db.scalars(
+            select(GroupMember)
+            .where(GroupMember.group_id == group_id)
+            .order_by(GroupMember.joined_at.asc(), GroupMember.user_id.asc())
+        )
     ).all()
     member_ids = [member.user_id for member in members]
 
+    exclude_entry_ids = exclude_entry_ids or set()
+    exclude_receipt_ids = exclude_receipt_ids or set()
+
     receipts = (await db.scalars(select(Receipt).where(Receipt.group_id == group_id))).all()
+    receipts = [receipt for receipt in receipts if receipt.id not in exclude_receipt_ids]
     receipt_ids = [receipt.id for receipt in receipts]
     line_items = (
         (await db.scalars(select(LineItem).where(LineItem.receipt_id.in_(receipt_ids)))).all()
@@ -88,6 +106,7 @@ async def compute_group_balances(db: AsyncSession, group_id: uuid.UUID) -> dict[
     )
 
     entries = (await db.scalars(select(ManualEntry).where(ManualEntry.group_id == group_id))).all()
+    entries = [entry for entry in entries if entry.id not in exclude_entry_ids]
     entry_ids = [entry.id for entry in entries]
     splits = (
         (
@@ -101,6 +120,14 @@ async def compute_group_balances(db: AsyncSession, group_id: uuid.UUID) -> dict[
     settlements = (
         await db.scalars(select(Settlement).where(Settlement.group_id == group_id))
     ).all()
+    settlements = [
+        settlement
+        for settlement in settlements
+        if not (
+            settlement.manual_entry_id in exclude_entry_ids
+            or settlement.receipt_id in exclude_receipt_ids
+        )
+    ]
 
     return accumulate_group_balances(
         member_ids=member_ids,
@@ -116,7 +143,13 @@ async def compute_group_balances(db: AsyncSession, group_id: uuid.UUID) -> dict[
 def compute_suggested_settlements(
     balances: dict[uuid.UUID, Decimal],
 ) -> list[dict[str, uuid.UUID | Decimal]]:
-    """Compute minimal set of transfers to settle all debts using a greedy algorithm."""
+    """Greedy settle-up transfers: at most N-1 of them, always settling everyone.
+
+    Repeatedly transfers the smaller of a debtor's debt and a creditor's credit,
+    which brings at least one person to zero each round. This is not guaranteed to
+    be the absolute minimum number of transfers (that problem is NP-hard), but it
+    always settles everyone with at most N-1 transfers.
+    """
     debtors: list[list] = []  # [user_id, abs_amount]
     creditors: list[list] = []  # [user_id, amount]
 
@@ -126,9 +159,10 @@ def compute_suggested_settlements(
         elif amount > 0:
             creditors.append([uid, amount])
 
-    # Sort descending by amount for greedy matching
-    debtors.sort(key=lambda x: x[1], reverse=True)
-    creditors.sort(key=lambda x: x[1], reverse=True)
+    # Sort descending by amount, ties broken by user id so identical balances
+    # always produce identical suggestions regardless of database row order.
+    debtors.sort(key=lambda x: (-x[1], str(x[0])))
+    creditors.sort(key=lambda x: (-x[1], str(x[0])))
 
     transfers: list[dict[str, uuid.UUID | Decimal]] = []
     di, ci = 0, 0

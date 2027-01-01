@@ -16,6 +16,12 @@ export function splitTypeCaption(splitType: string | null | undefined) {
   if (splitType === 'percentage') {
     return 'Custom percentage split'
   }
+  if (splitType === 'exact') {
+    return 'Split by exact amounts'
+  }
+  if (splitType === 'shares') {
+    return 'Split by shares'
+  }
   return 'Split'
 }
 

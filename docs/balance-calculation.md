@@ -37,28 +37,37 @@ Three types of events affect balances:
 
 ## How Splits Are Calculated
 
-When an expense is created (manual entry or receipt line item), the total amount must be divided among members. There are three split types, each with penny-perfect arithmetic.
+When an expense is created (manual entry or receipt line item), the total amount must be divided among members. There are five split types, each with penny-perfect arithmetic.
 
 ### Rounding Rule
 
-All money values are rounded to 2 decimal places using **ROUND_HALF_UP**:
+All shares are positive **whole cents**. Money coming from OCR is normalised to cents with **ROUND_HALF_UP** before persisting, but user-supplied amounts must already be an exact number of cents (otherwise the API rejects them with 422) and every allocation uses the deterministic **largest-remainder (Hamilton) allocator** in `backend/app/services/allocation.py`:
 
 ```
-round(value) = value.quantize(0.01, rounding=ROUND_HALF_UP)
+Given: total T (in integer cents), participants with weights w1..wn
+       (equal split: every weight is 1; percentage: the percentage;
+        shares: the weight)
+
+ideal_i = T * w_i / sum(w)            (exact rational)
+share_i = floor(ideal_i)              (in cents)
+
+leftover = T - sum(share_i)           (always < number of participants)
+The leftover cents are handed out one each to the participants with the
+largest fractional remainders, ties broken by ascending UUID string.
 ```
 
 ### Remainder Pattern
 
-To avoid losing or gaining pennies, the same pattern is used everywhere:
+The allocator guarantees:
 
 ```
-per_person = round(total / N)
-
-For members 1 to N-1:  share = per_person
-For member N (last):    share = total - sum(all previous shares)
+- Every share is a positive whole cent (the split is rejected with a 400
+  error when there are fewer cents than participants).
+- The shares sum to **exactly** the total.
+- Equal shares differ from each other by at most 1 cent.
+- The same inputs always produce the same shares, regardless of the order
+  in which participants are supplied or returned by the database.
 ```
-
-The last person (sorted by UUID) absorbs any rounding remainder. This guarantees the shares sum to **exactly** the total, with at most a 1-cent difference from the rounded per-person amount.
 
 ---
 
@@ -68,21 +77,18 @@ Divides the total equally among a set of members.
 
 **Two variants:**
 
-1. **Equal all** — `splits: []` (empty array) — divides among ALL group members
+1. **Equal all** — `splits: []` (empty array) — divides among ALL current group members
 2. **Custom equal** — `splits: [{user_id: A}, {user_id: B}]` — divides among only the listed members
 
 **Formula:**
 
 ```
-Given: total T, target members [M1, M2, ..., Mn] sorted by UUID
+Given: total T (in cents), target members [M1, M2, ..., Mn] sorted by UUID
 
-per_person = round(T / n)
+base, leftover = divmod(T, n)
 
-M1 gets: per_person
-M2 gets: per_person
-...
-M(n-1) gets: per_person
-Mn gets: T - (per_person * (n-1))
+The first `leftover` members (by UUID order) get base + 1 cent,
+the rest get base.
 ```
 
 ### Split Type: Full
@@ -98,16 +104,22 @@ U gets: round(T)
 
 ### Split Type: Percentage
 
-Each member is assigned a percentage. Percentages must sum to exactly 100%.
+Each member is assigned a percentage (0-100, at most 2 decimals). The percentages must total exactly 100%. Members with 0% are not stored. A single member with 100% is stored as the full amount for that member.
 
 ```
 Given: total T, splits [(M1, P1%), (M2, P2%), ..., (Mn, Pn%)]
 
-M1 gets: round(T * P1 / 100)
-...
-M(n-1) gets: round(T * P(n-1) / 100)
-Mn gets: T - sum(M1..M(n-1))       <-- remainder
+Shares are allocated proportionally to the percentages with the
+largest-remainder allocator, so they sum exactly to T.
 ```
+
+### Split Type: Exact
+
+Each participant is assigned an explicit amount. Every amount must be positive whole cents and the amounts must sum exactly to the expense total; a mismatch is rejected with a 400 naming the difference.
+
+### Split Type: Shares
+
+Each participant has a weight (positive, up to 2 decimals). The total is allocated proportionally: `total × weight_i / sum(weights)` with largest-remainder rounding. Example: R120.00 with weights 1:2:3 → R20.00, R40.00, R60.00.
 
 ---
 
@@ -121,10 +133,10 @@ Every group member starts at `0.00`.
 
 ### Step 2: Process Receipts
 
-For each **assigned** receipt, for each line item, for each item assignment:
+For each **assigned** receipt **in ZAR**, for each line item, for each item assignment:
 
 ```
-payer = receipt.paid_by
+payer = receipt.paid_by (or the uploader when unset)
 
 For each assignment on the item:
     IF assignment.user != payer:
@@ -133,6 +145,12 @@ For each assignment on the item:
     ELSE:
         skip (you don't owe yourself)
 ```
+
+Receipts in a foreign currency are **excluded** from balances. They are listed in
+`excluded_receipts` on the group balance response (and shown as a banner in the
+app) until their currency is changed to ZAR; assigning or marking them as paid is
+rejected. The legacy currency aliases `R`, `Rand`, `Rands` (and a missing
+currency) count as ZAR.
 
 ### Step 3: Process Manual Entries
 
@@ -158,10 +176,13 @@ paid_by (debtor)    +=  amount   (debt reduced)
 paid_to (creditor)  -=  amount   (credit reduced)
 ```
 
-**Validation rules:**
+**Validation rules** (checked while holding a row lock on the group so two
+concurrent requests cannot both validate against the same stale balance):
 - `paid_by` must have a negative balance (is a debtor)
 - `paid_to` must have a positive balance (is a creditor)
 - Amount cannot exceed the debtor's outstanding balance
+- Amount cannot exceed the amount owed to the receiver — a settlement must not
+  reverse the sign of either participant's balance
 
 ### The Self-Skip Rule
 
@@ -178,7 +199,7 @@ This means Alice's balance goes up by R60 (what others owe her), not R90 (what s
 
 ## How Suggested Settlements Are Computed
 
-For settling debts, the system computes the minimum set of transfers using a **greedy algorithm**.
+For settling debts, the system produces a set of transfers using a **greedy algorithm**. This is not guaranteed to be the absolute minimum number of transfers (that problem is NP-hard), but it always settles everyone with at most N-1 transfers.
 
 ### Algorithm
 
@@ -187,7 +208,9 @@ For settling debts, the system computes the minimum set of transfers using a **g
    - Debtors:   those with balance < 0 (owe money)
    - Creditors: those with balance > 0 (are owed money)
 
-2. Sort both lists by amount descending (largest first)
+2. Sort both lists by amount descending (largest first), ties broken by
+   ascending user id so the suggestions are deterministic even when the
+   database returns rows in a different order
 
 3. While debtors and creditors remain:
    a. Take the largest debtor D and largest creditor C
@@ -491,16 +514,20 @@ Alice (paid_to) -= 10  → Alice: +50 - 10 = +40
 | Coffee | Alice | R10 | Equal all 3 |
 
 ```
-per_person = round(10/3) = round(3.33333...) = 3.33
+Total in cents: 1000. base, leftover = divmod(1000, 3) → base 333, leftover 1
 
-Alice: 3.33 (skip — payer)
-Bob:   3.33
-Carol: 10.00 - 6.66 = 3.34   <-- 1 cent more (remainder)
+Alice: 3.33 or 3.34 depending on UUID order (skip — payer)
+Bob:   3.33 or 3.34
+Carol: the remaining 3.33 or 3.34
 ```
 
-**Balances:** Alice=+6.67, Bob=-3.33, Carol=-3.34 (sum=0)
+Exactly one participant carries the extra cent (largest-remainder); which one
+depends on UUID order, not on list position. For R100.00 among 7 people the
+shares are 4 × R14.29 and 3 × R14.28 — the error no longer accumulates on the
+last person (the old per-person half-up pattern gave 6 × R14.29 and 1 × R14.26).
 
-The extra penny always goes to the last person by UUID sort order. This is deterministic and reproducible.
+**Balances:** sum exactly to 0, and the two non-payer shares differ by at most
+1 cent. This is deterministic and reproducible.
 
 ---
 
@@ -509,13 +536,13 @@ The extra penny always goes to the last person by UUID sort order. This is deter
 ### Penny-Perfect Arithmetic
 
 - All calculations use Python `Decimal` (not floating point)
-- The remainder pattern ensures splits always sum to exactly the total
-- Maximum rounding error per person: 1 cent
-- The last member (by sorted UUID) absorbs any remainder
+- The largest-remainder allocator ensures splits always sum to exactly the total
+- Equal shares differ from each other by at most 1 cent
+- Impossible splits (fewer cents than participants) are rejected with a readable 400 before anything is written
 
 ### Zero-Sum Invariant
 
-The balance engine guarantees that the sum of all member balances is always exactly zero. This is enforced by the symmetric update pattern: every `-= amount` is paired with a `+= amount`.
+The balance engine guarantees that the sum of all balances in a group is always exactly zero, including balances of former members and excluded foreign-currency receipts. This is enforced by the symmetric update pattern: every `-= amount` is paired with a `+= amount`.
 
 ### Self-Skip Rule
 
@@ -526,12 +553,34 @@ When the payer is included in the split, their own share is skipped in the balan
 
 ### Settlement Validation
 
-Settlements are validated against current balances:
+Settlements are validated against current balances while holding the group lock:
 - The payer must be a debtor (negative balance)
 - The recipient must be a creditor (positive balance)
 - The amount cannot exceed the payer's debt
+- The amount cannot exceed the amount owed to the receiver
 
-This prevents over-settlement and ensures balances stay consistent.
+This prevents over-settlement in either direction and ensures balances never flip sign.
+
+### Mark as Paid
+
+"Mark as paid" on an expense records a settlement for the user's share. The recorded amount is **capped at the user's current debt and the payer's current credit**:
+
+```
+payable = max(0, min(share, -user_balance, payer_balance))
+```
+
+- When nothing is payable, the request is rejected with a 409 explaining that the expense may already have been settled.
+- When the share is partially payable (for example a R50.00 share with R30.00 already settled), R20.00 is recorded and the expense is resolved for that user.
+- The UI shows the exact amount that will be recorded, and the endpoints accept an optional `expected_amount` that must match under the lock (otherwise 409 without writing).
+- Undo deletes only the linked settlement that was recorded.
+
+### Deleting or Structurally Changing Expenses
+
+A group's Settle-page settlements are not linked to any one expense, so they are never silently deleted. Deleting an expense, or structurally editing its amount/participants, in a group that has such settlements requires an explicit `confirm_balance_change` confirmation; the 409 response lists each affected user's balance before and after. Metadata-only edits (for example renaming) never need this.
+
+### Former Members
+
+A member cannot leave or be removed while their balance is non-zero. Later changes cannot silently reopen a departed member's balance — such a change is rejected until they rejoin. Legacy groups that already contain former members with a non-zero balance keep those balances visible (labelled "(former member)") and settleable by current members; former members with a zero balance are omitted from the balance list and suggestions.
 
 ### Group Size Behavior
 
@@ -540,6 +589,9 @@ This prevents over-settlement and ensures balances stay consistent.
 | 1 member | No splits possible (need at least 2) |
 | 2 members | 1 transfer to settle. UI shows simple "you owe / are owed" |
 | 3+ members | Up to N-1 transfers. UI shows net position + suggested settlements |
+
+All manual split modes (equal, full, percentage, exact and shares) are available
+in any group of 2 or more members.
 
 ### What Cannot Break
 

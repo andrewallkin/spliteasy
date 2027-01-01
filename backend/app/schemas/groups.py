@@ -42,8 +42,17 @@ class GroupProfilePictureRequest(BaseModel):
     profile_picture: str
 
 
+class ExcludedReceiptOut(BaseModel):
+    id: uuid.UUID
+    nickname: str | None = None
+    merchant_name: str | None = None
+    currency: str | None = None
+    total_amount: Decimal | None = None
+
+
 class GroupBalanceResponse(BaseModel):
     group_id: uuid.UUID
     balances: list[BalanceItem]
     is_settled: bool
     total_owed: Decimal
+    excluded_receipts: list[ExcludedReceiptOut] = Field(default_factory=list)

@@ -24,3 +24,5 @@ class SplitType(str, enum.Enum):
     equal = "equal"
     full = "full"
     percentage = "percentage"
+    exact = "exact"
+    shares = "shares"

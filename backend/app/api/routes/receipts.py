@@ -16,17 +16,29 @@ from app.models.group_member import GroupMember
 from app.models.line_item import ItemAssignment, LineItem
 from app.models.receipt import Receipt, effective_receipt_image_paths
 from app.models.user import User
+from app.schemas.entries import MarkPaidRequest
 from app.schemas.receipts import (
     OCRLineItemOut,
     ReceiptAssignRequest,
+    ReceiptItemAssignmentOut,
     ReceiptOut,
     ReceiptPatchRequest,
     ReceiptShareLineOut,
     ReceiptShareOut,
     ReceiptUpdateItemsRequest,
 )
-from app.services.currency import normalize_currency
+from app.services.balance_guard import (
+    former_member_reopened_balances,
+    has_unlinked_settlements,
+    load_members,
+    member_display_names,
+    raise_balance_change_unconfirmed,
+    raise_former_member_conflict,
+)
+from app.services.balances import compute_group_balances
+from app.services.currency import is_zar_code, normalize_currency_strict
 from app.services.gcs import GCSService, get_gcs_service
+from app.services.group_lock import lock_group
 from app.services.mark_paid import (
     build_receipt_share_lines,
     create_receipt_mark_paid,
@@ -37,6 +49,13 @@ from app.services.mark_paid import (
     receipt_mark_paid_flags,
 )
 from app.services.ocr import extract_receipt_items, image_bytes_to_jpeg_bytes
+from app.services.receipt_assignments import (
+    allocate_item_shares,
+    build_assignment_rows,
+    load_member_ids,
+    validate_payer,
+    validate_receipt_assignable,
+)
 from app.services.receipt_images import signed_urls_for_receipt, signed_urls_for_receipts
 
 router = APIRouter(tags=["receipts"])
@@ -62,7 +81,7 @@ def _make_receipt_outs(receipts: list[Receipt], gcs: GCSService) -> list[Receipt
 
 
 def _effective_amount(item_in) -> Decimal:
-    """Return the line amount to use for ItemAssignment: final_line_total if provided, else amount."""
+    """Return the line amount to use for assignments: final_line_total if provided, else amount."""
     if item_in.final_line_total is not None:
         return Decimal(str(item_in.final_line_total))
     return Decimal(str(item_in.amount))
@@ -77,7 +96,7 @@ def _positive_ocr_items(items):
     """
     sort_index = 0
     for item in items:
-        final_total = Decimal(str(item.final_line_total))
+        final_total = _round(Decimal(str(item.final_line_total)))
         if final_total <= 0:
             continue
         yield sort_index, item, final_total
@@ -93,10 +112,33 @@ async def _get_receipt_for_group(
     return receipt
 
 
+async def _apply_balance_guards(
+    db: AsyncSession,
+    group_id: uuid.UUID,
+    before: dict,
+    after: dict,
+    confirm_balance_change: bool,
+) -> None:
+    """Former-member protection first, then the unlinked-settlement confirmation."""
+    members = await load_members(db, group_id)
+    name_map = await member_display_names(db, list(after))
+    raise_former_member_conflict(
+        former_member_reopened_balances(before, after, {m.user_id for m in members}), name_map
+    )
+    raise_balance_change_unconfirmed(
+        before,
+        after,
+        await has_unlinked_settlements(db, group_id),
+        confirm_balance_change,
+        name_map,
+    )
+
+
 async def _serialize_receipt_share(
     db: AsyncSession,
     receipt: Receipt,
     current_user_id: uuid.UUID,
+    balances: dict | None = None,
 ) -> ReceiptShareOut:
     share_totals_map = await get_receipt_share_totals(db, [receipt.id])
     share_totals = share_totals_map.get(receipt.id, {})
@@ -108,8 +150,10 @@ async def _serialize_receipt_share(
     users = (await db.scalars(select(User).where(User.id.in_(user_ids)))).all() if user_ids else []
     display_name_map = {u.id: u.display_name for u in users}
     lines = build_receipt_share_lines(receipt, share_totals, display_name_map, paid_map)
-    can_mark_paid, my_share_amount = receipt_mark_paid_flags(
-        receipt, share_totals, current_user_id, paid_map
+    if balances is None:
+        balances = await compute_group_balances(db, receipt.group_id)
+    can_mark_paid, my_share_amount, mark_paid_amount = receipt_mark_paid_flags(
+        receipt, share_totals, current_user_id, paid_map, balances
     )
     return ReceiptShareOut(
         id=receipt.id,
@@ -123,6 +167,7 @@ async def _serialize_receipt_share(
         splits=[ReceiptShareLineOut(**line) for line in lines],
         can_mark_paid=can_mark_paid,
         my_share_amount=my_share_amount,
+        mark_paid_amount=mark_paid_amount,
     )
 
 
@@ -185,7 +230,7 @@ async def upload_receipt(
         receipt.merchant_name = parsed.merchant_name
         receipt.currency = parsed.currency
         if parsed.total_amount is not None:
-            receipt.total_amount = Decimal(str(parsed.total_amount))
+            receipt.total_amount = _round(Decimal(str(parsed.total_amount)))
         receipt.ocr_raw_response = {
             "parsed": parsed.model_dump(mode="json"),
             "retried": extraction.retried,
@@ -194,6 +239,8 @@ async def upload_receipt(
         }
         receipt.status = "pending_review"
         for sort_index, item, final_total in _positive_ocr_items(parsed.items):
+            # OCR may return sub-cent amounts; normalise to cents (ROUND_HALF_UP)
+            # before persisting so amount and final_line_total always agree.
             db.add(
                 LineItem(
                     receipt_id=receipt.id,
@@ -203,9 +250,9 @@ async def upload_receipt(
                     uncertain=item.confidence < 0.85,
                     sort_order=sort_index,
                     quantity=item.quantity,
-                    price_per_unit=Decimal(str(item.price_per_unit)),
-                    line_subtotal=Decimal(str(item.line_subtotal)),
-                    line_discount=Decimal(str(item.line_discount)),
+                    price_per_unit=_round(Decimal(str(item.price_per_unit))),
+                    line_subtotal=_round(Decimal(str(item.line_subtotal))),
+                    line_discount=_round(Decimal(str(item.line_discount))),
                     final_line_total=final_total,
                     confidence=item.confidence,
                 )
@@ -236,6 +283,8 @@ async def get_receipt(
 async def patch_receipt(
     receipt_id: uuid.UUID,
     payload: ReceiptPatchRequest,
+    confirm_balance_change: bool = False,
+    confirm_currency_conversion: bool = False,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
     gcs: GCSService = Depends(get_gcs_service),
@@ -244,6 +293,8 @@ async def patch_receipt(
     if not receipt:
         raise HTTPException(status_code=404, detail="Receipt not found")
     await require_group_member(receipt.group_id, user, db)
+    await lock_group(db, receipt.group_id)
+    before = await compute_group_balances(db, receipt.group_id)
 
     if payload.nickname is not None:
         receipt.nickname = payload.nickname or None
@@ -252,7 +303,46 @@ async def patch_receipt(
     if payload.total_amount is not None:
         receipt.total_amount = payload.total_amount
     if payload.currency is not None:
-        receipt.currency = normalize_currency(payload.currency) if payload.currency.strip() else None
+        stripped = payload.currency.strip()
+        if stripped:
+            try:
+                new_currency = normalize_currency_strict(stripped)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            new_currency = None
+        old_currency = receipt.currency
+        if new_currency != old_currency:
+            if (
+                receipt.status == "assigned"
+                and is_zar_code(old_currency)
+                and not is_zar_code(new_currency)
+                and await receipt_has_linked_settlements(db, receipt.id)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot change the currency after someone marked this receipt as paid",
+                )
+            if not is_zar_code(old_currency) and is_zar_code(new_currency):
+                # Converting a foreign receipt to rand must be an explicit
+                # confirmation that the amounts were actually converted.
+                if not confirm_currency_conversion:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "currency_conversion_required",
+                            "message": (
+                                "Changing this receipt to ZAR counts its amounts as rand. "
+                                "Confirm that you have converted the total and line items "
+                                "to rand first."
+                            ),
+                        },
+                    )
+            receipt.currency = new_currency
+
+    await db.flush()
+    after = await compute_group_balances(db, receipt.group_id)
+    await _apply_balance_guards(db, receipt.group_id, before, after, confirm_balance_change)
 
     await db.commit()
     await db.refresh(receipt)
@@ -277,34 +367,52 @@ async def get_receipt_items(
         )
     ).all()
 
-    # Fetch assignments and build assignee map
     item_ids = [row.id for row in rows]
-    assignee_map: dict[uuid.UUID, str | None] = {}
+    assignments_by_item: dict[uuid.UUID, list[ItemAssignment]] = {}
     if item_ids:
         assignments = (
-            await db.scalars(select(ItemAssignment).where(ItemAssignment.line_item_id.in_(item_ids)))
+            await db.scalars(
+                select(ItemAssignment).where(ItemAssignment.line_item_id.in_(item_ids))
+            )
         ).all()
-        by_item: dict[uuid.UUID, list[ItemAssignment]] = {}
-        for a in assignments:
-            by_item.setdefault(a.line_item_id, []).append(a)
-        for item_id, item_assignments in by_item.items():
-            if len(item_assignments) == 1 and item_assignments[0].share_type == ShareType.full:
-                assignee_map[item_id] = str(item_assignments[0].user_id)
-            else:
-                assignee_map[item_id] = None
+        for assignment in assignments:
+            assignments_by_item.setdefault(assignment.line_item_id, []).append(assignment)
 
     out = []
     for row in rows:
         item_out = OCRLineItemOut.model_validate(row)
-        item_out.assignee = assignee_map.get(row.id)
+        item_assignments = sorted(
+            assignments_by_item.get(row.id, []), key=lambda a: str(a.user_id)
+        )
+        item_out.assignments = [
+            ReceiptItemAssignmentOut(
+                user_id=a.user_id,
+                share_type=(
+                    a.share_type.value if hasattr(a.share_type, "value") else str(a.share_type)
+                ),
+                share_amount=Decimal(str(a.share_amount)),
+            )
+            for a in item_assignments
+        ]
+        if len(item_assignments) == 1 and _share_type(item_assignments[0]) == ShareType.full:
+            item_out.assignee = str(item_assignments[0].user_id)
+        else:
+            item_out.assignee = None
         out.append(item_out)
     return out
+
+
+def _share_type(assignment: ItemAssignment) -> ShareType:
+    if isinstance(assignment.share_type, ShareType):
+        return assignment.share_type
+    return ShareType(assignment.share_type)
 
 
 @router.put("/receipts/{receipt_id}/items", response_model=ReceiptOut)
 async def update_receipt_items(
     receipt_id: uuid.UUID,
     payload: ReceiptUpdateItemsRequest,
+    confirm_balance_change: bool = False,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
     gcs: GCSService = Depends(get_gcs_service),
@@ -315,33 +423,134 @@ async def update_receipt_items(
     await require_group_member(receipt.group_id, user, db)
     if receipt.status not in ("pending_review", "confirmed", "assigned"):
         raise HTTPException(status_code=400, detail="Receipt not editable in current state")
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="At least one line item is required")
     if await receipt_has_linked_settlements(db, receipt.id):
         raise HTTPException(
             status_code=409,
             detail="Cannot change items after someone marked this receipt as paid",
         )
 
+    any_shares = any(item.shares is not None for item in payload.items)
+    all_shares = all(item.shares is not None for item in payload.items)
+    if any_shares != all_shares:
+        raise HTTPException(status_code=400, detail="Assignments must be provided for all items or none")
+    atomic = any_shares
+    if atomic and payload.paid_by is None:
+        raise HTTPException(status_code=400, detail="paid_by is required when shares are provided")
+    if not atomic and payload.paid_by is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="paid_by can only be provided together with shares on every item",
+        )
+    if not atomic and payload.currency is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="currency can only be converted together with assignments (shares on every item)",
+        )
+    for item in payload.items:
+        if _effective_amount(item) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Item '{item.description}' must have a positive amount",
+            )
+
+    # An atomic save may convert the currency in the same transaction so no
+    # state exists where stored foreign amounts count as rand.
+    pending_currency: str | None = None
+    if atomic and payload.currency is not None:
+        stripped = payload.currency.strip()
+        if stripped:
+            try:
+                new_currency = normalize_currency_strict(stripped)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            new_currency = None
+        if new_currency != receipt.currency:
+            if (
+                not is_zar_code(receipt.currency)
+                and is_zar_code(new_currency)
+                and not payload.confirm_currency_conversion
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "currency_conversion_required",
+                        "message": (
+                            "Changing this receipt to ZAR counts its amounts as rand. "
+                            "Confirm that you have converted the total and line items "
+                            "to rand first."
+                        ),
+                    },
+                )
+            pending_currency = new_currency
+
+    await lock_group(db, receipt.group_id)
+    before = await compute_group_balances(db, receipt.group_id)
+    member_ids = await load_member_ids(db, receipt.group_id)
+    # Re-check under the lock: a concurrent mark-as-paid may have committed
+    # between the first check and the lock.
+    if await receipt_has_linked_settlements(db, receipt.id):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot change items after someone marked this receipt as paid",
+        )
+
+    planned: list[list[tuple[uuid.UUID, str, Decimal]]] = []
+    if atomic:
+        if pending_currency is not None:
+            # Apply the conversion before validation so the ZAR check sees the
+            # currency this transaction is saving.
+            receipt.currency = pending_currency
+        validate_receipt_assignable(receipt.currency)
+        validate_payer(payload.paid_by, member_ids)
+        for item in payload.items:
+            planned.append(
+                allocate_item_shares(
+                    _effective_amount(item), item.shares, member_ids, item.description
+                )
+            )
+
     await db.execute(delete(LineItem).where(LineItem.receipt_id == receipt.id))
+    await db.flush()
+    new_items: list[LineItem] = []
     for index, item in enumerate(payload.items):
         effective = _effective_amount(item)
-        db.add(
-            LineItem(
-                receipt_id=receipt.id,
-                group_id=receipt.group_id,
-                description=item.description,
-                amount=effective,
-                uncertain=False,
-                sort_order=index,
-                quantity=item.quantity,
-                price_per_unit=item.price_per_unit,
-                line_subtotal=item.line_subtotal,
-                line_discount=item.line_discount,
-                final_line_total=item.final_line_total if item.final_line_total is not None else effective,
-            )
+        line_item = LineItem(
+            receipt_id=receipt.id,
+            group_id=receipt.group_id,
+            description=item.description,
+            amount=effective,
+            uncertain=False,
+            sort_order=index,
+            quantity=item.quantity,
+            price_per_unit=item.price_per_unit,
+            line_subtotal=item.line_subtotal,
+            line_discount=item.line_discount,
+            final_line_total=item.final_line_total if item.final_line_total is not None else effective,
         )
-    if receipt.status == "pending_review":
+        db.add(line_item)
+        new_items.append(line_item)
+    await db.flush()
+
+    if atomic:
+        for line_item, allocated in zip(new_items, planned, strict=True):
+            for row in build_assignment_rows(line_item.id, allocated):
+                db.add(row)
+        receipt.status = "assigned"
+        receipt.paid_by_user_id = payload.paid_by
+    elif receipt.status == "assigned":
+        # Plain replacement without assignments: the receipt is excluded from
+        # balances until it is assigned again.
         receipt.status = "confirmed"
+        receipt.paid_by_user_id = None
     receipt.version += 1
+
+    await db.flush()
+    after = await compute_group_balances(db, receipt.group_id)
+    await _apply_balance_guards(db, receipt.group_id, before, after, confirm_balance_change)
+
     await db.commit()
     await db.refresh(receipt)
     return await asyncio.to_thread(_make_receipt_out, receipt, gcs)
@@ -351,6 +560,7 @@ async def update_receipt_items(
 async def assign_receipt(
     receipt_id: uuid.UUID,
     payload: ReceiptAssignRequest,
+    confirm_balance_change: bool = False,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
     gcs: GCSService = Depends(get_gcs_service),
@@ -367,64 +577,62 @@ async def assign_receipt(
             detail="Cannot reassign after someone marked this receipt as paid",
         )
 
-    members = (await db.scalars(select(GroupMember).where(GroupMember.group_id == receipt.group_id))).all()
-    member_id_set = {member.user_id for member in members}
+    await lock_group(db, receipt.group_id)
+    before = await compute_group_balances(db, receipt.group_id)
+    member_ids = await load_member_ids(db, receipt.group_id)
+    # Re-check under the lock: a concurrent mark-as-paid may have committed
+    # between the first check and the lock.
+    if await receipt_has_linked_settlements(db, receipt.id):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot reassign after someone marked this receipt as paid",
+        )
+    validate_receipt_assignable(receipt.currency)
+    validate_payer(payload.paid_by, member_ids)
 
-    line_items = (await db.scalars(select(LineItem).where(LineItem.receipt_id == receipt.id))).all()
-    line_item_ids = {line_item.id for line_item in line_items}
-    payload_ids = {assignment.line_item_id for assignment in payload.assignments}
-    if payload_ids != line_item_ids:
-        raise HTTPException(status_code=400, detail="Assignments must include all line items exactly once")
+    line_items = (
+        await db.scalars(
+            select(LineItem).where(LineItem.receipt_id == receipt.id).order_by(LineItem.sort_order)
+        )
+    ).all()
+    item_by_id = {line_item.id: line_item for line_item in line_items}
+    if {assignment.line_item_id for assignment in payload.assignments} != set(item_by_id) or len(
+        payload.assignments
+    ) != len(item_by_id):
+        raise HTTPException(
+            status_code=400, detail="Assignments must include all line items exactly once"
+        )
+
+    # Allocate every item's shares before deleting the previous assignments so a
+    # failed reassignment leaves the existing rows untouched.
+    plan: list[tuple[uuid.UUID, list[tuple[uuid.UUID, str, Decimal]]]] = []
+    seen_items: set[uuid.UUID] = set()
+    for assignment in payload.assignments:
+        if assignment.line_item_id in seen_items:
+            raise HTTPException(
+                status_code=400, detail="Assignments must include all line items exactly once"
+            )
+        seen_items.add(assignment.line_item_id)
+        item = item_by_id[assignment.line_item_id]
+        allocated = allocate_item_shares(item.amount, assignment.shares, member_ids, item.description)
+        plan.append((item.id, allocated))
 
     await db.execute(
         delete(ItemAssignment).where(
-            ItemAssignment.line_item_id.in_(list(line_item_ids))
+            ItemAssignment.line_item_id.in_([item.id for item in line_items])
         )
     )
-    by_id = {line_item.id: line_item for line_item in line_items}
-    for assignment in payload.assignments:
-        item = by_id[assignment.line_item_id]
-        if len(assignment.shares) == 1 and assignment.shares[0].share_type == "full":
-            if assignment.shares[0].user_id not in member_id_set:
-                raise HTTPException(status_code=400, detail="Assigned user must be a group member")
-            db.add(
-                ItemAssignment(
-                    line_item_id=item.id,
-                    user_id=assignment.shares[0].user_id,
-                    share_type="full",
-                    share_amount=item.amount,
-                )
-            )
-        else:
-            # Equal split among the users listed in shares
-            equal_users = sorted(
-                [s.user_id for s in assignment.shares if s.share_type == "equal"],
-                key=lambda v: str(v),
-            )
-            if not equal_users:
-                raise HTTPException(status_code=400, detail="Equal split requires at least one user")
-            if any(uid not in member_id_set for uid in equal_users):
-                raise HTTPException(status_code=400, detail="Assigned users must be group members")
-            n = len(equal_users)
-            per_person = _round(item.amount / Decimal(str(n)))
-            running = Decimal("0")
-            for i, uid in enumerate(equal_users):
-                if i < n - 1:
-                    share = per_person
-                    running += share
-                else:
-                    share = item.amount - running
-                db.add(
-                    ItemAssignment(
-                        line_item_id=item.id,
-                        user_id=uid,
-                        share_type="equal",
-                        share_amount=share,
-                    )
-                )
+    for item_id, allocated in plan:
+        for row in build_assignment_rows(item_id, allocated):
+            db.add(row)
     receipt.status = "assigned"
     receipt.paid_by_user_id = payload.paid_by
     receipt.version += 1
+
+    await db.flush()
+    after = await compute_group_balances(db, receipt.group_id)
+    await _apply_balance_guards(db, receipt.group_id, before, after, confirm_balance_change)
+
     await db.commit()
     await db.refresh(receipt)
     return await asyncio.to_thread(_make_receipt_out, receipt, gcs)
@@ -433,6 +641,7 @@ async def assign_receipt(
 @router.delete("/receipts/{receipt_id}", status_code=204)
 async def delete_receipt(
     receipt_id: uuid.UUID,
+    confirm_balance_change: bool = False,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
     gcs: GCSService = Depends(get_gcs_service),
@@ -441,10 +650,17 @@ async def delete_receipt(
     if not receipt:
         raise HTTPException(status_code=404, detail="Receipt not found")
     await require_group_member(receipt.group_id, user, db)
-    for path in effective_receipt_image_paths(receipt):
-        await asyncio.to_thread(gcs.delete_image, path)
+    await lock_group(db, receipt.group_id)
+    before = await compute_group_balances(db, receipt.group_id)
+    after = await compute_group_balances(db, receipt.group_id, exclude_receipt_ids={receipt.id})
+    # Both checks run before any image is removed from storage.
+    await _apply_balance_guards(db, receipt.group_id, before, after, confirm_balance_change)
+
+    paths = effective_receipt_image_paths(receipt)
     await db.delete(receipt)
     await db.commit()
+    for path in paths:
+        await asyncio.to_thread(gcs.delete_image, path)
 
 
 @router.get("/receipts/{receipt_id}/image")
@@ -493,13 +709,18 @@ async def list_group_receipts(
 async def mark_receipt_paid(
     group_id: uuid.UUID,
     receipt_id: uuid.UUID,
+    payload: MarkPaidRequest | None = None,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     await require_group_member(group_id, user, db)
     receipt = await _get_receipt_for_group(db, group_id, receipt_id)
-    await create_receipt_mark_paid(db, group_id, receipt, user.id)
-    return await _serialize_receipt_share(db, receipt, user.id)
+    await lock_group(db, group_id)
+    balances = await compute_group_balances(db, group_id)
+    expected = payload.expected_amount if payload else None
+    await create_receipt_mark_paid(db, group_id, receipt, user.id, balances, expected)
+    balances = await compute_group_balances(db, group_id)
+    return await _serialize_receipt_share(db, receipt, user.id, balances)
 
 
 @router.delete("/groups/{group_id}/receipts/{receipt_id}/mark-paid", response_model=ReceiptShareOut)
@@ -511,5 +732,12 @@ async def unmark_receipt_paid(
 ):
     await require_group_member(group_id, user, db)
     receipt = await _get_receipt_for_group(db, group_id, receipt_id)
+    await lock_group(db, group_id)
+    before = await compute_group_balances(db, group_id)
     await delete_receipt_mark_paid(db, group_id, receipt, user.id)
-    return await _serialize_receipt_share(db, receipt, user.id)
+    await db.flush()
+    after = await compute_group_balances(db, group_id)
+    await _apply_balance_guards(db, group_id, before, after, confirm_balance_change=True)
+    await db.commit()
+    balances = await compute_group_balances(db, group_id)
+    return await _serialize_receipt_share(db, receipt, user.id, balances)

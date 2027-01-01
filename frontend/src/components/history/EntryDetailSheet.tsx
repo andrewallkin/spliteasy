@@ -8,6 +8,7 @@ import {
   unmarkEntryPaid,
   updateEntry,
 } from '@/api/groups'
+import { SplitEditor } from '@/components/expenses/SplitEditor'
 import { BottomSheet } from '@/components/ui/BottomSheet'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
@@ -15,17 +16,27 @@ import { Field } from '@/components/ui/Field'
 import { Input } from '@/components/ui/Input'
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner'
 import { PencilSquareIcon } from '@/components/ui/icons'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
-import { Select } from '@/components/ui/Select'
 import { TypeBadge } from '@/components/ui/TypeBadge'
 import { useAuth } from '@/context/AuthContext'
 import { useToast } from '@/context/ToastContext'
 import type { GroupHistoryItem, GroupMember, ManualEntryDetail } from '@/types/models'
 import { formatCurrency } from '@/utils/currency'
-import { getErrorMessage } from '@/utils/errors'
+import { getBalanceChangeDetail, getErrorMessage } from '@/utils/errors'
+import { isMoneyTextValid, parseMoneyInput } from '@/utils/money'
 
-import { formatHistoryDate, formatHistoryTime, type RequestConfirm, type SplitMode, toSplitMode } from './historyFormat'
+import {
+  formatHistoryDate,
+  formatHistoryTime,
+  type RequestConfirm,
+  toSplitMode,
+} from './historyFormat'
 import { displayNameFor, entryHasPaidSplits, MarkPaidButtons, SplitLineRow, splitTypeCaption } from './historyShared'
+import {
+  buildSplitsPayload,
+  draftStateFromEntry,
+  type SplitDraftState,
+  type SplitMode,
+} from '@/lib/splitPayload'
 
 export function EntryDetailModal({
   isOpen,
@@ -38,16 +49,16 @@ export function EntryDetailModal({
   descriptionDraft,
   amountDraft,
   splitMode,
+  splitState,
   paidBy,
-  fullSplitUserId,
-  firstUserPercentage,
+  moneyError,
   onClose,
   onDescriptionChange,
   onAmountChange,
   onSplitModeChange,
+  onSplitStateChange,
   onPaidByChange,
-  onFullSplitUserIdChange,
-  onFirstUserPercentageChange,
+  onAmountBlur,
   onSave,
   onDelete,
   canMarkPaid,
@@ -68,34 +79,29 @@ export function EntryDetailModal({
   descriptionDraft: string
   amountDraft: string
   splitMode: SplitMode
+  splitState: SplitDraftState
   paidBy: string
-  fullSplitUserId: string
-  firstUserPercentage: number
+  moneyError?: string | null
   onClose: () => void
   onDescriptionChange: (value: string) => void
   onAmountChange: (value: string) => void
   onSplitModeChange: (value: SplitMode) => void
+  onSplitStateChange: (state: SplitDraftState) => void
   onPaidByChange: (value: string) => void
-  onFullSplitUserIdChange: (value: string) => void
-  onFirstUserPercentageChange: (value: number) => void
+  onAmountBlur: () => void
   onSave: () => void
   onDelete: () => void
   canMarkPaid?: boolean
   canUndoMarkPaid?: boolean
+  markPaidAmount?: string | null
+  myShareAmount?: string | null
   isMarkPaidLoading?: boolean
   onMarkPaid?: () => void
   onUnmarkPaid?: () => void
   historyItem?: GroupHistoryItem | null
   currentUserId?: string
 }) {
-  const parsedAmount = Number(amountDraft) || 0
-  const secondUser = members[1]
   const canEditStructure = canEdit && !entryHasPaidSplits(entry)
-  const splitModeOptions = [
-    { value: 'equal' as const, label: 'Equal' },
-    { value: 'full' as const, label: 'Full' },
-    { value: 'percentage' as const, label: 'Custom %' },
-  ]
   const historyEntryData = historyItem?.type === 'entry' ? historyItem.data : null
   const metaSplits = historyEntryData && 'splits' in historyEntryData && Array.isArray(historyEntryData.splits)
     ? historyEntryData.splits
@@ -130,7 +136,7 @@ export function EntryDetailModal({
           || isSaving
           || isDeleting
           || !descriptionDraft.trim()
-          || (canEditStructure && parsedAmount <= 0)
+          || (canEditStructure && (!isMoneyTextValid(amountDraft) || Number(parseMoneyText(amountDraft)) <= 0))
         }
         size="sm"
       >
@@ -196,85 +202,59 @@ export function EntryDetailModal({
             />
           </Field>
 
-          <Field label="Amount" htmlFor="entryAmount">
+          <Field
+            label="Amount"
+            htmlFor="entryAmount"
+            error={amountDraft.trim() !== '' && !isMoneyTextValid(amountDraft) ? 'Amount must have at most 2 decimal places' : undefined}
+          >
             <Input
               id="entryAmount"
               value={amountDraft}
               onChange={(event) => onAmountChange(event.target.value)}
+              onBlur={onAmountBlur}
               inputMode="decimal"
               disabled={!canEditStructure || isSaving || isDeleting}
             />
           </Field>
 
           <Field label="Paid by" htmlFor="entryPaidBy">
-            <Select
+            <select
               id="entryPaidBy"
               value={paidBy}
               onChange={(event) => onPaidByChange(event.target.value)}
               disabled={!canEditStructure || isSaving || isDeleting}
+              className="h-12 w-full rounded-2xl border-[1.5px] border-field-border bg-field px-4 text-base text-ink outline-none transition-all duration-200 focus:border-pastel-purple focus:bg-white focus:ring-4 focus:ring-pastel-lavender/35 disabled:opacity-60"
             >
               {members.map((member) => (
                 <option key={member.user_id} value={member.user_id}>
                   {member.display_name}
                 </option>
               ))}
-            </Select>
+            </select>
           </Field>
 
-          <Field label="Split mode">
-            <SegmentedControl
-              value={splitMode}
-              onChange={onSplitModeChange}
-              options={splitModeOptions}
-              disabled={!canEditStructure || isSaving || isDeleting}
-            />
-          </Field>
-
-          {splitMode === 'full' && (
-            <Field label="Who owes full amount" htmlFor="entryFullSplitUser">
-              <Select
-                id="entryFullSplitUser"
-                value={fullSplitUserId}
-                onChange={(event) => onFullSplitUserIdChange(event.target.value)}
-                disabled={!canEditStructure || isSaving || isDeleting}
-              >
-                {members
-                  .filter((member) => member.user_id !== paidBy)
-                  .map((member) => (
-                    <option key={member.user_id} value={member.user_id}>
-                      {member.display_name}
-                    </option>
-                  ))}
-              </Select>
-            </Field>
-          )}
-
-          {splitMode === 'percentage' && members.length >= 2 && secondUser && (
-            <Field label="Percentage split">
-              <input
-                type="range"
-                min={1}
-                max={99}
-                step={1}
-                value={firstUserPercentage}
-                onChange={(event) => onFirstUserPercentageChange(Number(event.target.value))}
-                disabled={!canEditStructure || isSaving || isDeleting}
-                className="w-full accent-violet-500 disabled:opacity-60"
-              />
-              <div className="mt-2 flex justify-between text-sm text-ink-secondary">
-                <span>
-                  {members[0]?.display_name}: <span className="font-semibold text-ink">{firstUserPercentage}%</span>
-                </span>
-                <span>
-                  {secondUser.display_name}: <span className="font-semibold text-ink">{100 - firstUserPercentage}%</span>
-                </span>
-              </div>
-            </Field>
+          <SplitEditor
+            mode={splitMode}
+            state={splitState}
+            members={members}
+            amount={amountDraft}
+            currentUserId={currentUserId}
+            disabled={!canEditStructure || isSaving || isDeleting}
+            onModeChange={onSplitModeChange}
+            onStateChange={onSplitStateChange}
+          />
+          {moneyError && (
+            <p className="mt-1.5 text-xs font-medium text-rose-500">{moneyError}</p>
           )}
         </div>
       )}
     </BottomSheet>
   )
+}
+
+function parseMoneyText(value: string): number {
+  const parsed = parseMoneyInput(value)
+  return parsed.ok ? parsed.value : 0
 }
 
 
@@ -297,8 +277,20 @@ export function useExpenseEntryModal(
   const [amountDraft, setAmountDraft] = useState('')
   const [paidByDraft, setPaidByDraft] = useState('')
   const [splitModeDraft, setSplitModeDraft] = useState<SplitMode>('equal')
-  const [fullSplitUserIdDraft, setFullSplitUserIdDraft] = useState('')
-  const [firstUserPercentageDraft, setFirstUserPercentageDraft] = useState(50)
+  const [splitStateDraft, setSplitStateDraft] = useState<SplitDraftState>({
+    equalMembers: 'all',
+    fullUserId: '',
+    percentages: {},
+    exactAmounts: {},
+    weights: {},
+  })
+  const [moneyError, setMoneyError] = useState<string | null>(null)
+  const [initialSnapshot, setInitialSnapshot] = useState<{
+    amount: string
+    paidBy: string
+    mode: SplitMode
+    state: SplitDraftState
+  } | null>(null)
 
   useEffect(() => {
     if (!selectedEntry || entryMembers.length === 0) {
@@ -311,28 +303,19 @@ export function useExpenseEntryModal(
 
     const splitMode = toSplitMode(selectedEntry.split_type)
     setSplitModeDraft(splitMode)
-
-    if (splitMode === 'full') {
-      const splitUser = selectedEntry.splits[0]?.user_id ?? entryMembers.find((member) => member.user_id !== selectedEntry.created_by)?.user_id ?? ''
-      setFullSplitUserIdDraft(splitUser)
-    } else {
-      setFullSplitUserIdDraft('')
-    }
-
-    if (splitMode === 'percentage' && entryMembers.length >= 2) {
-      const firstMember = entryMembers[0]
-      const firstSplit = selectedEntry.splits.find((split) => split.user_id === firstMember.user_id)
-      if (firstSplit?.percentage != null) {
-        setFirstUserPercentageDraft(Math.max(1, Math.min(99, Number(firstSplit.percentage))))
-      } else {
-        const total = Number(selectedEntry.total_amount) || 0
-        const share = Number(firstSplit?.amount ?? 0)
-        const percent = total > 0 ? Math.round((share / total) * 100) : 50
-        setFirstUserPercentageDraft(Math.max(1, Math.min(99, percent)))
-      }
-    } else {
-      setFirstUserPercentageDraft(50)
-    }
+    const state = draftStateFromEntry(
+      selectedEntry.split_type,
+      entryMembers.map((member) => member.user_id),
+      selectedEntry.splits,
+    )
+    setSplitStateDraft(state)
+    setMoneyError(null)
+    setInitialSnapshot({
+      amount: selectedEntry.total_amount,
+      paidBy: selectedEntry.created_by,
+      mode: splitMode,
+      state,
+    })
   }, [selectedEntry, entryMembers])
 
   const canEdit = useMemo(() => {
@@ -372,6 +355,18 @@ export function useExpenseEntryModal(
     setSelectedEntryRef(null)
     setSelectedEntry(null)
     setEntryMembers([])
+    setInitialSnapshot(null)
+  }
+
+  function structuralChanged(): boolean {
+    if (!initialSnapshot || !selectedEntry) return true
+    if (amountDraft !== initialSnapshot.amount) return true
+    if (paidByDraft !== initialSnapshot.paidBy) return true
+    if (splitModeDraft !== initialSnapshot.mode) return true
+    const current = JSON.stringify(splitStateDraft)
+    const initial = JSON.stringify(initialSnapshot.state)
+    if (current !== initial) return true
+    return false
   }
 
   async function onSaveEntry() {
@@ -382,48 +377,78 @@ export function useExpenseEntryModal(
       addToast('error', 'Description is required')
       return
     }
-    const parsedAmount = Number(amountDraft)
-    if (parsedAmount <= 0) {
-      addToast('error', 'Amount must be positive')
-      return
-    }
-    if (entryMembers.length < 2 && splitModeDraft !== 'equal') {
-      addToast('error', 'This split mode requires at least two members')
-      return
+    const structural = structuralChanged()
+    const parsedAmount = parseMoneyInput(amountDraft)
+    if (structural && !entryHasPaidSplits(selectedEntry)) {
+      if (!parsedAmount.ok) {
+        addToast('error', 'Amount must have at most 2 decimal places')
+        return
+      }
+      if (parsedAmount.value <= 0) {
+        addToast('error', 'Amount must be positive')
+        return
+      }
     }
 
-    let splits: Array<{ user_id: string; percentage?: number }> = []
-    if (splitModeDraft === 'full') {
-      if (!fullSplitUserIdDraft || fullSplitUserIdDraft === paidByDraft) {
-        addToast('error', 'Pick another member to owe the full amount')
+    // When the participants are unchanged, omit `splits` so the backend
+    // preserves the stored participants (including any departed members)
+    // and recalculates the shares for the new total.
+    const participantsChanged =
+      JSON.stringify(splitStateDraft) !== JSON.stringify(initialSnapshot?.state)
+    let payload: unknown
+    if (entryHasPaidSplits(selectedEntry) || !structural) {
+      payload = { description: descriptionDraft.trim() }
+    } else {
+      const splitsResult = buildSplitsPayload(splitModeDraft, amountDraft, entryMembers, splitStateDraft)
+      if (!splitsResult.ok) {
+        setMoneyError(splitsResult.error)
+        addToast('error', splitsResult.error)
         return
       }
-      splits = [{ user_id: fullSplitUserIdDraft }]
-    } else if (splitModeDraft === 'percentage') {
-      const firstUser = entryMembers[0]
-      const secondUser = entryMembers[1]
-      if (!firstUser || !secondUser) {
-        addToast('error', 'Percentage split requires two members')
-        return
+      setMoneyError(null)
+      payload = {
+        description: descriptionDraft.trim(),
+        total_amount: parsedAmount.ok ? parsedAmount.text : undefined,
+        split_type: splitsResult.split_type,
+        paid_by: paidByDraft,
+        ...(participantsChanged ? { splits: splitsResult.splits } : {}),
       }
-      splits = [
-        { user_id: firstUser.user_id, percentage: firstUserPercentageDraft },
-        { user_id: secondUser.user_id, percentage: 100 - firstUserPercentageDraft },
-      ]
     }
 
     setIsSavingEntry(true)
     try {
-      const payload = entryHasPaidSplits(selectedEntry)
-        ? { description: descriptionDraft.trim() }
-        : {
-            description: descriptionDraft.trim(),
-            total_amount: parsedAmount,
-            split_type: splitModeDraft,
-            paid_by: paidByDraft,
-            splits,
-          }
       await updateEntry(selectedEntryRef.groupId, selectedEntryRef.entryId, payload)
+      addToast('success', 'Expense updated')
+      await loadHistory()
+      closeEntryModal(true)
+    } catch (error) {
+      const detail = getBalanceChangeDetail(error)
+      if (detail) {
+        const lines = detail.changes
+          .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
+          .join('\n')
+        setIsSavingEntry(false)
+        const confirmed = await requestConfirm({
+          title: 'This changes balances',
+          message: `${detail.message}\n\n${lines}`,
+          confirmLabel: 'Save anyway',
+        })
+        if (confirmed) {
+          await saveEntryWithConfirmation(payload)
+        }
+        return
+      }
+      addToast('error', getErrorMessage(error, 'Unable to update expense'))
+    } finally {
+      setIsSavingEntry(false)
+    }
+  }
+
+  async function saveEntryWithConfirmation(payload: unknown) {
+    if (!selectedEntryRef) return
+    setIsSavingEntry(true)
+    try {
+      await updateEntry(selectedEntryRef.groupId, selectedEntryRef.entryId, payload, true)
       addToast('success', 'Expense updated')
       await loadHistory()
       closeEntryModal(true)
@@ -447,13 +472,34 @@ export function useExpenseEntryModal(
       return
     }
 
+    await deleteEntryFlow()
+  }
+
+  async function deleteEntryFlow(confirmBalanceChange = false) {
+    if (!selectedEntryRef) return
     setIsDeletingEntry(true)
     try {
-      await deleteEntry(selectedEntryRef.groupId, selectedEntryRef.entryId)
+      await deleteEntry(selectedEntryRef.groupId, selectedEntryRef.entryId, confirmBalanceChange)
       addToast('success', 'Expense deleted')
       closeEntryModal(true)
       await loadHistory()
     } catch (error) {
+      const detail = getBalanceChangeDetail(error)
+      if (detail) {
+        setIsDeletingEntry(false)
+        const lines = detail.changes
+          .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
+          .join('\n')
+        const confirmed = await requestConfirm({
+          title: 'This changes balances',
+          message: `${detail.message}\n\n${lines}`,
+          confirmLabel: 'Delete anyway',
+        })
+        if (confirmed) {
+          await deleteEntryFlow(true)
+        }
+        return
+      }
       addToast('error', getErrorMessage(error, 'Unable to delete expense'))
     } finally {
       setIsDeletingEntry(false)
@@ -463,16 +509,25 @@ export function useExpenseEntryModal(
   async function onMarkEntryPaid() {
     if (!selectedEntryRef) return
     const payerName = entryMembers.find((m) => m.user_id === selectedEntry?.created_by)?.display_name ?? 'them'
-    const amount = selectedEntry?.my_share_amount ?? ''
+    const recorded = Number(markPaidAmount ?? myShareAmount ?? 0)
+    const share = Number(myShareAmount ?? 0)
+    let message = `Record that you paid ${payerName} ${formatCurrency(recorded)} for ${selectedEntry?.description ?? 'this expense'}?`
+    if (share > recorded) {
+      message = `Your share is ${formatCurrency(share)}. Based on current balances, ${formatCurrency(recorded)} will be recorded.`
+    }
     const confirmed = await requestConfirm({
       title: 'Mark as paid?',
-      message: `Record that you paid ${payerName} ${formatCurrency(Number(amount))} for ${selectedEntry?.description ?? 'this expense'}?`,
+      message,
       confirmLabel: 'Mark as paid',
     })
     if (!confirmed) return
     setIsMarkPaidLoading(true)
     try {
-      const updated = await markEntryPaid(selectedEntryRef.groupId, selectedEntryRef.entryId)
+      const updated = await markEntryPaid(
+        selectedEntryRef.groupId,
+        selectedEntryRef.entryId,
+        String(markPaidAmount ?? myShareAmount ?? ''),
+      )
       setSelectedEntry(updated)
       addToast('success', 'Marked as paid')
       await loadHistory()
@@ -509,6 +564,8 @@ export function useExpenseEntryModal(
   const payerDisplayName = selectedEntry
     ? entryMembers.find((member) => member.user_id === selectedEntry.created_by)?.display_name ?? null
     : null
+  const myShareAmount = selectedEntry?.my_share_amount ?? null
+  const markPaidAmount = selectedEntry?.mark_paid_amount ?? null
 
   return {
     isEntryModalOpen,
@@ -524,19 +581,26 @@ export function useExpenseEntryModal(
       ? selectedEntry.splits.some((split) => split.user_id === user.id && split.is_paid === true)
       : false,
     myShareAmount: selectedEntry?.my_share_amount,
+    markPaidAmount: selectedEntry?.mark_paid_amount,
     payerDisplayName,
     descriptionDraft,
     amountDraft,
     splitModeDraft,
+    splitStateDraft,
     paidByDraft,
-    fullSplitUserIdDraft,
-    firstUserPercentageDraft,
+    moneyError,
     setDescriptionDraft,
     setAmountDraft,
     setSplitModeDraft,
+    setSplitStateDraft,
     setPaidByDraft,
-    setFullSplitUserIdDraft,
-    setFirstUserPercentageDraft,
+    setMoneyError,
+    onAmountBlur: () => {
+      const parsed = parseMoneyInput(amountDraft)
+      if (parsed.ok) {
+        setAmountDraft(parsed.text)
+      }
+    },
     openEntryModal,
     closeEntryModal,
     onSaveEntry,

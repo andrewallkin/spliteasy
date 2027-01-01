@@ -72,6 +72,20 @@ def test_positive_ocr_items_empty_input() -> None:
     assert list(_positive_ocr_items([])) == []
 
 
+def test_positive_ocr_items_normalises_sub_cent_amounts() -> None:
+    items = [
+        _item("MILK", "10.005"),
+        _item("BREAD", "14.999"),
+    ]
+
+    kept = list(_positive_ocr_items(items))
+
+    assert [final for _, _, final in kept] == [
+        Decimal("10.01"),
+        Decimal("15.00"),
+    ]
+
+
 def _receipt(items: list[OCRLineItemExtracted], total: str = "100.00") -> ReceiptOCRResult:
     return ReceiptOCRResult(
         merchant_name="Checkers",
