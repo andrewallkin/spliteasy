@@ -51,13 +51,17 @@ export async function joinGroupByCode(code: string) {
   return response.data
 }
 
-export async function getGroupMembers(groupId: string) {
-  const response = await api.get<GroupMember[]>(`/groups/${groupId}/members`)
+export async function getGroupMembers(groupId: string) {  const response = await api.get<GroupMember[]>(`/groups/${groupId}/members`)
   return response.data
 }
 
 export async function getGroup(groupId: string) {
   const response = await api.get<Group>(`/groups/${groupId}`)
+  return response.data
+}
+
+export async function getReceipt(receiptId: string) {
+  const response = await api.get<Receipt>(`/receipts/${receiptId}`)
   return response.data
 }
 
@@ -142,7 +146,7 @@ export async function deleteEntry(
 export async function markEntryPaid(groupId: string, entryId: string, expectedAmount?: string) {
   const response = await api.post<ManualEntryDetail>(
     `/groups/${groupId}/entries/${entryId}/mark-paid`,
-    expectedAmount != null ? { expected_amount: expectedAmount } : undefined,
+    expectedAmount ? { expected_amount: expectedAmount } : undefined,
   )
   return response.data
 }
@@ -159,7 +163,7 @@ export async function markReceiptPaid(
 ) {
   const response = await api.post<ReceiptShareOut>(
     `/groups/${groupId}/receipts/${receiptId}/mark-paid`,
-    expectedAmount != null ? { expected_amount: expectedAmount } : undefined,
+    expectedAmount ? { expected_amount: expectedAmount } : undefined,
   )
   return response.data
 }
@@ -211,13 +215,25 @@ export async function getReceiptImageBlob(receiptId: string, index = 0) {
   return response.data
 }
 
-export async function updateReceiptItems(receiptId: string, payload: unknown) {
-  const response = await api.put<Receipt>(`/receipts/${receiptId}/items`, payload)
+export async function updateReceiptItems(
+  receiptId: string,
+  payload: unknown,
+  confirmBalanceChange = false,
+) {
+  const response = await api.put<Receipt>(`/receipts/${receiptId}/items`, payload, {
+    params: confirmBalanceChange ? { confirm_balance_change: true } : undefined,
+  })
   return response.data
 }
 
-export async function patchReceipt(receiptId: string, payload: unknown) {
-  const response = await api.patch<Receipt>(`/receipts/${receiptId}`, payload)
+export async function patchReceipt(
+  receiptId: string,
+  payload: unknown,
+  confirmBalanceChange = false,
+) {
+  const response = await api.patch<Receipt>(`/receipts/${receiptId}`, payload, {
+    params: confirmBalanceChange ? { confirm_balance_change: true } : undefined,
+  })
   return response.data
 }
 

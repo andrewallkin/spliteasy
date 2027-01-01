@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import {
   deleteReceipt,
   getGroupMembers,
+  getReceipt,
   getReceiptItems,
   markReceiptPaid,
   patchReceipt,
@@ -34,7 +35,7 @@ import type {
   OCRLineItem,
 } from '@/types/models'
 import { DEFAULT_CURRENCY, formatCurrency } from '@/utils/currency'
-import { getBalanceChangeDetail, getErrorMessage } from '@/utils/errors'
+import { getBalanceChangeDetail, getErrorMessage, type BalanceChangeDetail } from '@/utils/errors'
 import { allocateEqual, toCents } from '@/utils/allocation'
 import { isMoneyTextValid, parseMoneyInput } from '@/utils/money'
 
@@ -174,6 +175,7 @@ export function ReceiptDetailModal({
   currentUserId?: string
 }) {
   const memberIds = useMemo(() => members.map((member) => member.user_id), [members])
+  const itemsLocked = Boolean(hasPaidSplits)
 
   // Per-member share summary using the same largest-remainder rules as the backend.
   const splitSummary = useMemo(() => {
@@ -330,7 +332,7 @@ export function ReceiptDetailModal({
                         placeholder="Description"
                         value={item.description}
                         onChange={(e) => onItemChange(item.key, { description: e.target.value })}
-                        disabled={isSaving || isDeleting}
+                        disabled={itemsLocked || isSaving || isDeleting}
                       />
                     </div>
                     {uncertain && (
@@ -342,7 +344,7 @@ export function ReceiptDetailModal({
                     <button
                       type="button"
                       onClick={() => onItemDelete(item.key)}
-                      disabled={isSaving || isDeleting}
+                      disabled={itemsLocked || isSaving || isDeleting}
                       aria-label="Delete line item"
                       className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl text-ink-tertiary transition hover:bg-surface-secondary hover:text-ink disabled:opacity-40"
                     >
@@ -352,19 +354,19 @@ export function ReceiptDetailModal({
 
                   <div className="grid grid-cols-3 gap-2">
                     <Field label="Qty">
-                      <Input inputMode="numeric" value={item.quantity} onChange={(e) => onItemChange(item.key, { quantity: e.target.value })} disabled={isSaving || isDeleting} />
+                      <Input inputMode="numeric" value={item.quantity} onChange={(e) => onItemChange(item.key, { quantity: e.target.value })} disabled={itemsLocked || isSaving || isDeleting} />
                     </Field>
                     <Field label="Price/unit">
-                      <Input inputMode="decimal" value={item.price_per_unit} onChange={(e) => onItemChange(item.key, { price_per_unit: e.target.value })} disabled={isSaving || isDeleting} />
+                      <Input inputMode="decimal" value={item.price_per_unit} onChange={(e) => onItemChange(item.key, { price_per_unit: e.target.value })} disabled={itemsLocked || isSaving || isDeleting} />
                     </Field>
                     <Field label="Pre-Discount">
-                      <Input inputMode="decimal" value={item.line_subtotal} onChange={(e) => onItemChange(item.key, { line_subtotal: e.target.value })} disabled={isSaving || isDeleting} readOnly={item.isManual} className={item.isManual ? 'bg-surface-secondary text-ink-tertiary' : ''} />
+                      <Input inputMode="decimal" value={item.line_subtotal} onChange={(e) => onItemChange(item.key, { line_subtotal: e.target.value })} disabled={itemsLocked || isSaving || isDeleting} readOnly={item.isManual} className={item.isManual ? 'bg-surface-secondary text-ink-tertiary' : ''} />
                     </Field>
                     <Field label="Discount">
-                      <Input inputMode="decimal" value={item.line_discount} onChange={(e) => onItemChange(item.key, { line_discount: e.target.value })} disabled={isSaving || isDeleting} />
+                      <Input inputMode="decimal" value={item.line_discount} onChange={(e) => onItemChange(item.key, { line_discount: e.target.value })} disabled={itemsLocked || isSaving || isDeleting} />
                     </Field>
                     <Field label="After Discount" className="col-span-2">
-                      <Input inputMode="decimal" value={item.final_line_total} onChange={(e) => onItemChange(item.key, { final_line_total: e.target.value })} disabled={isSaving || isDeleting} readOnly={item.isManual} className={item.isManual ? 'bg-surface-secondary text-ink-tertiary' : ''} />
+                      <Input inputMode="decimal" value={item.final_line_total} onChange={(e) => onItemChange(item.key, { final_line_total: e.target.value })} disabled={itemsLocked || isSaving || isDeleting} readOnly={item.isManual} className={item.isManual ? 'bg-surface-secondary text-ink-tertiary' : ''} />
                     </Field>
                   </div>
 
@@ -379,7 +381,7 @@ export function ReceiptDetailModal({
                     <ItemAssignControls
                       value={item.assignState}
                       members={members}
-                      disabled={isSaving || isDeleting}
+                      disabled={itemsLocked || isSaving || isDeleting}
                       onChange={(next) => onItemAssignChange(item.key, next)}
                     />
                   </Field>
@@ -390,7 +392,7 @@ export function ReceiptDetailModal({
             <button
               type="button"
               onClick={onItemAdd}
-              disabled={isSaving || isDeleting}
+              disabled={itemsLocked || isSaving || isDeleting}
               className="flex w-full items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-line py-3 text-sm font-bold text-ink-tertiary transition hover:border-violet-200 hover:text-ink-secondary disabled:opacity-40"
             >
               <PlusIcon className="h-4 w-4" />
@@ -486,9 +488,10 @@ export function useReceiptDetailModal(
     setInitialCurrency(data.currency ?? 'ZAR')
 
     try {
-      const [ocrItems, groupMembers] = await Promise.all([
+      const [ocrItems, groupMembers, receiptResponse] = await Promise.all([
         getReceiptItems(item.id),
         getGroupMembers(item.group_id),
+        getReceipt(item.id),
       ])
       const memberIds = groupMembers.map((member) => member.user_id)
       const drafts = ocrItems.map((it, i) => itemDraftFromOCR(it, i, memberIds))
@@ -496,14 +499,13 @@ export function useReceiptDetailModal(
       setInitialItems(drafts)
       setNextItemKey(ocrItems.length)
       setMembers(groupMembers)
-      const storedPaidBy = data.paid_by_user_id as string | null | undefined
+      // Fall back to the uploader, exactly as the balances service does.
+      const storedPaidBy =
+        (data.paid_by_user_id as string | null | undefined) ?? receiptResponse.uploaded_by
       if (storedPaidBy) {
         setPaidBy(storedPaidBy)
-      } else if (groupMembers.length > 0) {
-        // Fall back to the uploader (the balances service does the same).
-        setPaidBy(groupMembers[0].user_id)
       }
-      setInitialPaidBy(storedPaidBy ?? (groupMembers.length > 0 ? groupMembers[0].user_id : ''))
+      setInitialPaidBy(storedPaidBy ?? '')
     } catch (error) {
       addToast('error', getErrorMessage(error, 'Unable to load receipt details'))
     } finally {
@@ -662,7 +664,7 @@ export function useReceiptDetailModal(
           addToast('error', assignmentPayload.error)
           return
         }
-        await updateReceiptItems(receiptId, {
+        const itemsPayload = {
           paid_by: paidBy,
           items: items.map((item, index) => ({
             description: item.description || 'Item',
@@ -674,14 +676,52 @@ export function useReceiptDetailModal(
             final_line_total: item.final_line_total || null,
             shares: assignmentPayload.assignments[index].shares,
           })),
-        })
-        await patchReceipt(receiptId, {
+        }
+        const receiptPayload = {
           nickname: nickname || null,
           merchant_name: merchantName || null,
           total_amount: totalAmount.trim() === '' ? null : parsedTotal.ok ? parsedTotal.text : null,
           currency: currency || null,
-        })
+        }
+        try {
+          await updateReceiptItems(receiptId, itemsPayload)
+          await patchReceipt(receiptId, receiptPayload)
+        } catch (saveError) {
+          const detail = getBalanceChangeDetail(saveError)
+          if (!detail) throw saveError
+          setIsSaving(false)
+          await confirmAndSaveStructure(itemsPayload, receiptPayload, detail)
+          return
+        }
       }
+      addToast('success', 'Receipt updated')
+      await loadHistory()
+      closeReceiptModal(true)
+    } catch (error) {
+      addToast('error', getErrorMessage(error, 'Unable to save receipt'))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  async function confirmAndSaveStructure(
+    itemsPayload: unknown,
+    receiptPayload: unknown,
+    detail: BalanceChangeDetail,
+  ) {
+    const lines = detail.changes
+      .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
+      .join('\n')
+    const confirmed = await requestConfirm({
+      title: 'This changes balances',
+      message: `${detail.message}\n\n${lines}`,
+      confirmLabel: 'Save anyway',
+    })
+    if (!confirmed) return
+    setIsSaving(true)
+    try {
+      await updateReceiptItems(receiptId, itemsPayload, true)
+      await patchReceipt(receiptId, receiptPayload, true)
       addToast('success', 'Receipt updated')
       await loadHistory()
       closeReceiptModal(true)

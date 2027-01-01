@@ -56,6 +56,10 @@ def allocate_item_shares(
     shares are allocated with the shared largest-remainder allocator. Raises HTTP
     400 before anything is written when invalid.
     """
+    if item_amount <= 0:
+        _reject(
+            f"Item '{item_description}' must have a positive amount before it can be assigned"
+        )
     if not shares:
         _reject(f"At least one assignee is required for item '{item_description}'")
     user_ids = [share.user_id for share in shares]

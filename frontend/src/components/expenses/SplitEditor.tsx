@@ -78,6 +78,15 @@ export function SplitEditor({
       rows.push({ uid: member.user_id, weight: parsed })
     }
     if (rows.length === 0) return null
+    // The backend sorts participants by user id before allocating; mirror that
+    // so the preview always matches what will be saved.
+    rows.sort((a, b) => (a.uid < b.uid ? -1 : a.uid > b.uid ? 1 : 0))
+    if (mode === 'exact') {
+      // Exact amounts are used as typed; no proportional rescaling.
+      const out: Record<string, number> = {}
+      for (const row of rows) out[row.uid] = Math.round(row.weight * 100)
+      return out
+    }
     const floors = allocateWeights(totalCents, rows.map((row) => row.weight))
     if (floors.length === 0) return null
     const out: Record<string, number> = {}

@@ -427,10 +427,23 @@ async def update_receipt_items(
             status_code=400,
             detail="paid_by can only be provided together with shares on every item",
         )
+    for item in payload.items:
+        if _effective_amount(item) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Item '{item.description}' must have a positive amount",
+            )
 
     await lock_group(db, receipt.group_id)
     before = await compute_group_balances(db, receipt.group_id)
     member_ids = await load_member_ids(db, receipt.group_id)
+    # Re-check under the lock: a concurrent mark-as-paid may have committed
+    # between the first check and the lock.
+    if await receipt_has_linked_settlements(db, receipt.id):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot change items after someone marked this receipt as paid",
+        )
 
     planned: list[list[tuple[uuid.UUID, str, Decimal]]] = []
     if atomic:
@@ -511,6 +524,13 @@ async def assign_receipt(
     await lock_group(db, receipt.group_id)
     before = await compute_group_balances(db, receipt.group_id)
     member_ids = await load_member_ids(db, receipt.group_id)
+    # Re-check under the lock: a concurrent mark-as-paid may have committed
+    # between the first check and the lock.
+    if await receipt_has_linked_settlements(db, receipt.id):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot reassign after someone marked this receipt as paid",
+        )
     validate_receipt_assignable(receipt.currency)
     validate_payer(payload.paid_by, member_ids)
 

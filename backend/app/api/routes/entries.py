@@ -455,6 +455,13 @@ async def update_entry(
     members = await load_members(db, group_id)
     member_ids = {member.user_id for member in members}
     before = await compute_group_balances(db, group_id)
+    # Re-check under the lock: a concurrent mark-as-paid may have committed
+    # between the first check and the lock.
+    if await entry_has_linked_settlements(db, entry.id):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot change splits or amounts after someone marked this expense as paid",
+        )
 
     split_type = _normalize_split_type(
         payload.split_type if payload.split_type is not None else stored_type

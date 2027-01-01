@@ -308,6 +308,49 @@ async def test_atomic_item_save(client, db_session, make_user, make_group):
     assert {a_["user_id"] for a_ in by_description["Bread"]["assignments"]} == {a.id, b.id, c.id}
 
 
+async def test_empty_item_list_rejected(client, db_session, make_user, make_group):
+    a = await make_user("A")
+    group = await make_group("g", [a.user])
+    receipt = await seed_receipt(db_session, group, a.user, [("Milk", "30.00")])
+    response = await client.put(f"/receipts/{receipt.id}/items", json={"items": []}, headers=a.headers)
+    assert response.status_code == 400
+
+
+async def test_zero_amount_items_rejected_not_500(client, db_session, make_user, make_group):
+    a, b = await make_user("A"), await make_user("B")
+    group = await make_group("g", [a.user, b.user])
+    receipt = await seed_receipt(
+        db_session, group, a.user, [("Milk", "30.00")], status="confirmed", paid_by=a.user
+    )
+
+    # Zero-amount item with a full assignee must be a 400, never a 500.
+    full = await client.put(
+        f"/receipts/{receipt.id}/items",
+        json={
+            "paid_by": a.id,
+            "items": [
+                {"description": "Freebie", "amount": "0.00",
+                 "shares": [{"user_id": b.id, "share_type": "full"}]},
+            ],
+        },
+        headers=a.headers,
+    )
+    assert full.status_code == 400, full.text
+
+    # Plain replacement with a zero amount is also rejected.
+    plain = await client.put(
+        f"/receipts/{receipt.id}/items",
+        json={"items": [{"description": "Freebie", "amount": "0.00"}]},
+        headers=a.headers,
+    )
+    assert plain.status_code == 400, plain.text
+
+    # Nothing changed.
+    items = await get_items(db_session, receipt)
+    assert [item.amount for item in items] == [Decimal("30.00")]
+    assert (await client.get(f"/receipts/{receipt.id}", headers=a.headers)).json()["status"] == "confirmed"
+
+
 async def test_atomic_save_rejected_leaves_nothing_changed(
     client, db_session, make_user, make_group
 ):
