@@ -35,7 +35,7 @@ import type {
   OCRLineItem,
 } from '@/types/models'
 import { DEFAULT_CURRENCY, formatCurrency, isZarCurrencyText } from '@/utils/currency'
-import { getBalanceChangeDetail, getErrorMessage, type BalanceChangeDetail } from '@/utils/errors'
+import { getBalanceChangeDetail, getErrorMessage } from '@/utils/errors'
 import { allocateEqual, toCents } from '@/utils/allocation'
 import { isMoneyTextValid, parseMoneyInput } from '@/utils/money'
 
@@ -725,139 +725,89 @@ export function useReceiptDetailModal(
         hasPaidSplits || totalAmount.trim() === '' ? undefined : parsedTotal.ok ? parsedTotal.text : undefined,
       ...(includeCurrency ? { currency: currency || null } : {}),
     })
-    setIsSaving(true)
-    try {
-      if (hasPaidSplits) {
-        // Paid splits lock the items; metadata-only edits are still allowed.
-        await patchReceipt(receiptId, buildReceiptPayload(true), patchOptions)
-      } else if (convertsToZar) {
-        if (diff.changed || isAssignedAtLoad) {
-          // One atomic request converts the currency and saves the items and
-          // assignments together, so no state exists where the stored foreign
-          // amounts count as rand.
-          try {
-            await updateReceiptItems(receiptId, buildItemsPayload(true))
-          } catch (saveError) {
-            const detail = getBalanceChangeDetail(saveError)
-            if (!detail) throw saveError
+    async function performSave(confirmBalanceChange: boolean) {
+      setIsSaving(true)
+      try {
+        if (hasPaidSplits) {
+          // Paid splits lock the items; metadata-only edits are still allowed.
+          await patchReceipt(receiptId, buildReceiptPayload(true), {
+            confirmBalanceChange,
+            ...(patchOptions ?? {}),
+          })
+        } else if (convertsToZar) {
+          if (diff.changed || isAssignedAtLoad) {
+            // One atomic request converts the currency and saves the items and
+            // assignments together, so no state exists where the stored foreign
+            // amounts count as rand. The follow-up PATCH carries the receipt
+            // total, nickname and merchant.
+            await updateReceiptItems(receiptId, buildItemsPayload(true), confirmBalanceChange)
+            await patchReceipt(receiptId, buildReceiptPayload(false), { confirmBalanceChange })
+          } else {
+            // Conversion-only save of an unassigned receipt: it stays awaiting
+            // assignment.
+            await patchReceipt(receiptId, buildReceiptPayload(true), {
+              confirmBalanceChange,
+              ...patchOptions,
+            })
+          }
+        } else if (stillForeign) {
+          if (diff.payerOrAssigneesChanged && !diff.itemsEdited) {
             setIsSaving(false)
-            await confirmAndRetryAssignment(buildItemsPayload(true), detail)
+            addToast(
+              'error',
+              'Assignments and the payer can only be saved once this receipt is in ZAR. Convert the amounts to rand and set the currency to ZAR first.',
+            )
             return
           }
-          await patchReceipt(receiptId, buildReceiptPayload(false))
+          if (diff.itemsEdited) {
+            // Item edits are saved without assignments; a foreign receipt cannot
+            // hold assignments.
+            await updateReceiptItems(receiptId, buildItemsPayload(false), confirmBalanceChange)
+          }
+          await patchReceipt(receiptId, buildReceiptPayload(true), { confirmBalanceChange })
+          if (diff.payerOrAssigneesChanged) {
+            addToast(
+              'info',
+              'Item changes saved. Assignments and the payer were not changed — convert the receipt to ZAR first.',
+            )
+          }
+        } else if (hasStructure) {
+          // Atomic save: items and assignments in one request, receipt stays assigned.
+          await updateReceiptItems(receiptId, buildItemsPayload(true), confirmBalanceChange)
+          await patchReceipt(receiptId, buildReceiptPayload(true), { confirmBalanceChange })
         } else {
-          // Conversion-only save of an unassigned receipt: it stays awaiting
-          // assignment.
-          await patchReceipt(receiptId, buildReceiptPayload(true), patchOptions)
+          // Metadata-only edit: never touch items or assignments.
+          await patchReceipt(receiptId, buildReceiptPayload(true), { confirmBalanceChange })
         }
-      } else if (stillForeign) {
-        if (diff.payerOrAssigneesChanged && !diff.itemsEdited) {
+        addToast('success', 'Receipt updated')
+        await loadHistory()
+        closeReceiptModal(true)
+      } catch (error) {
+        const detail = getBalanceChangeDetail(error)
+        if (detail && !confirmBalanceChange) {
+          // Nothing was committed: replay the whole save after confirmation so
+          // every step (currency, items, assignments, total, metadata) runs.
           setIsSaving(false)
-          addToast(
-            'error',
-            'Assignments and the payer can only be saved once this receipt is in ZAR. Convert the amounts to rand and set the currency to ZAR first.',
-          )
-          return
-        }
-        if (diff.itemsEdited) {
-          // Item edits are saved without assignments; a foreign receipt cannot
-          // hold assignments.
-          try {
-            await updateReceiptItems(receiptId, buildItemsPayload(false))
-          } catch (saveError) {
-            const detail = getBalanceChangeDetail(saveError)
-            if (!detail) throw saveError
-            setIsSaving(false)
-            await confirmAndRetryAssignment(buildItemsPayload(false), detail)
-            return
+          const lines = detail.changes
+            .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
+            .join('\n')
+          const confirmed = await requestConfirm({
+            title: 'This changes balances',
+            message: `${detail.message}\n\n${lines}`,
+            confirmLabel: 'Save anyway',
+          })
+          if (confirmed) {
+            await performSave(true)
           }
-        }
-        await patchReceipt(receiptId, buildReceiptPayload(true))
-        if (diff.payerOrAssigneesChanged) {
-          addToast(
-            'info',
-            'Item changes saved. Assignments and the payer were not changed — convert the receipt to ZAR first.',
-          )
-        }
-      } else if (hasStructure) {
-        // Atomic save: items and assignments in one request, receipt stays assigned.
-        const itemsPayload = buildItemsPayload(true)
-        try {
-          await updateReceiptItems(receiptId, itemsPayload)
-          await patchReceipt(receiptId, buildReceiptPayload(true))
-        } catch (saveError) {
-          const detail = getBalanceChangeDetail(saveError)
-          if (!detail) throw saveError
-          setIsSaving(false)
-          await confirmAndSaveStructure(itemsPayload, buildReceiptPayload(true), detail)
           return
         }
-      } else {
-        // Metadata-only edit: never touch items or assignments.
-        await patchReceipt(receiptId, buildReceiptPayload(true))
+        addToast('error', getErrorMessage(error, 'Unable to save receipt'))
+      } finally {
+        setIsSaving(false)
       }
-      addToast('success', 'Receipt updated')
-      await loadHistory()
-      closeReceiptModal(true)
-    } catch (error) {
-      addToast('error', getErrorMessage(error, 'Unable to save receipt'))
-    } finally {
-      setIsSaving(false)
     }
-  }
 
-  async function confirmAndRetryAssignment(
-    itemsPayload: unknown,
-    detail: BalanceChangeDetail,
-  ) {
-    const lines = detail.changes
-      .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
-      .join('\n')
-    const confirmed = await requestConfirm({
-      title: 'This changes balances',
-      message: `${detail.message}\n\n${lines}`,
-      confirmLabel: 'Save anyway',
-    })
-    if (!confirmed) return
-    setIsSaving(true)
-    try {
-      await updateReceiptItems(receiptId, itemsPayload, true)
-      addToast('success', 'Receipt updated')
-      await loadHistory()
-      closeReceiptModal(true)
-    } catch (error) {
-      addToast('error', getErrorMessage(error, 'Unable to save receipt'))
-    } finally {
-      setIsSaving(false)
-    }
-  }
-
-  async function confirmAndSaveStructure(
-    itemsPayload: unknown,
-    receiptPayload: unknown,
-    detail: BalanceChangeDetail,
-  ) {
-    const lines = detail.changes
-      .map((change) => `${change.display_name}: ${change.before} → ${change.after}`)
-      .join('\n')
-    const confirmed = await requestConfirm({
-      title: 'This changes balances',
-      message: `${detail.message}\n\n${lines}`,
-      confirmLabel: 'Save anyway',
-    })
-    if (!confirmed) return
-    setIsSaving(true)
-    try {
-      await updateReceiptItems(receiptId, itemsPayload, true)
-      await patchReceipt(receiptId, receiptPayload, { confirmBalanceChange: true, confirmCurrencyConversion: true })
-      addToast('success', 'Receipt updated')
-      await loadHistory()
-      closeReceiptModal(true)
-    } catch (error) {
-      addToast('error', getErrorMessage(error, 'Unable to save receipt'))
-    } finally {
-      setIsSaving(false)
-    }
+    await performSave(false)
   }
 
   async function onDelete() {
