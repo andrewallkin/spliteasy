@@ -75,20 +75,26 @@ export function GroupScopedHistory({
     setIsLoading(true)
     try {
       setItems(await getHistory(groupId, filter === 'all' ? undefined : filter))
-      if (onReceiptsChanged) onReceiptsChanged()
     } catch (error) {
       addToast('error', getErrorMessage(error, 'Unable to load history'))
     } finally {
       setIsLoading(false)
     }
-  }, [groupId, filter, addToast, onReceiptsChanged])
+  }, [groupId, filter, addToast])
 
   useEffect(() => {
     void loadHistory()
   }, [loadHistory])
 
+  // Only edits notify the parent. Doing it from loadHistory would loop: the parent
+  // re-renders, passes a new callback, and the effect above loads history again.
+  async function reloadAfterReceiptChange() {
+    await loadHistory()
+    onReceiptsChanged?.()
+  }
+
   const entryModal = useExpenseEntryModal(loadHistory, deleteConfirm.confirm, onBalancesChanged)
-  const receiptModal = useReceiptDetailModal(loadHistory, deleteConfirm.confirm, onBalancesChanged)
+  const receiptModal = useReceiptDetailModal(reloadAfterReceiptChange, deleteConfirm.confirm, onBalancesChanged)
 
   const filterOptions = useMemo(
     () => historyFilters.map((value) => ({ value, label: historyFilterLabels[value] })),
